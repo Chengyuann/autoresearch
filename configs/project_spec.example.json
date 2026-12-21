@@ -1,0 +1,57 @@
+{
+  "project_name": "example-competition-or-research-task",
+  "primary_metric": "balanced_accuracy_or_domain_mean",
+  "tie_breaker": "cross_domain_std_asc",
+  "daily_submission_cap": 5,
+  "formal_submission_budget_total": 5,
+  "max_concurrent_gpu_slots": 2,
+  "first_submit_after_audits": 2,
+  "stale_in_flight_hours": 48,
+  "domain_weights": {
+    "domain_a": 1.0,
+    "domain_b": 1.0,
+    "domain_c": 1.0
+  },
+  "frozen_files": {
+    "README.md": "<fill-sha256-after-freezing-evaluator-and-splits>"
+  },
+  "static_audit": {
+    "narrow_patterns": [],
+    "min_corpus_support": 5
+  },
+  "ucb": {
+    "exploration_weight": 0.045,
+    "cost_penalty_per_hour": 0.015
+  },
+  "branches": {
+    "b1_fast_lexical_or_baseline": {
+      "description": "Fast CPU orthogonal branch (used continuously and as fallback when GPU quota is exhausted)",
+      "required_for_ensemble": true,
+      "target_min_runs": 2,
+      "stagnation_limit": 3,
+      "novelty_prior": 0.02
+    },
+    "b2_structured_features": {
+      "description": "Domain-specific structured features / GBDT / state-machine priors",
+      "required_for_ensemble": true,
+      "target_min_runs": 2,
+      "stagnation_limit": 3,
+      "novelty_prior": 0.03
+    },
+    "b3_neural_backbone": {
+      "description": "Pretrained neural encoder / fine-tuned backbone / reranker",
+      "required_for_ensemble": true,
+      "target_min_runs": 2,
+      "stagnation_limit": 3,
+      "novelty_prior": 0.04
+    },
+    "ensemble_or_router": {
+      "description": "Nested OOF stacking / domain router unlocked after orthogonal branches stabilize",
+      "required_for_ensemble": false,
+      "target_min_runs": 1,
+      "stagnation_limit": 2,
+      "novelty_prior": 0.025,
+      "is_ensemble": true
+    }
+  }
+}

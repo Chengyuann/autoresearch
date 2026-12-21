@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "autoresearch-vnext"
+version = "0.1.0"
+description = "Unified AutoResearch & Anti-Overfitting RSI Framework fusing async job orchestration, strict same-tier blind evaluation, differential replay, and Git-backed single-source-of-truth experiment tracking."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+
+[project.scripts]
+autoresearch = "autoresearch_core.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["autoresearch_core*"]

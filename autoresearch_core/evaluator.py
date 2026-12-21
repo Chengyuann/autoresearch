@@ -1,0 +1,380 @@
+"""Anti-overfitting evaluation engine, AST static auditor, and strict same-tier gates.
+
+Designed to prevent adaptive overfitting and cross-split ranking inversions:
+1. Strict Same-Tier Comparability:
+   - `explore` is compared ONLY against `explore`.
+   - `audit` is compared ONLY against `audit`.
+   - Parent-child promotion uses ONLY the highest common completed split; if missing,
+     returns `PENDING_SAME_SPLIT_AUDIT` (never compares child explore vs parent audit).
+   - Global champion strictly requires a completed `audit`-tier evaluation.
+2. Stratified Equal-Weight Paired Bootstrap:
+   - Resamples within each domain separately so multi-domain official equal-weight scoring
+     is preserved even when domain task counts differ (e.g. 30/60/60).
+3. True AST Docstring Stripping & Configurable Pattern Checks:
+   - Removes actual AST docstring nodes before scanning for narrow overfit patterns.
+"""
+from __future__ import annotations
+
+import ast
+from collections import defaultdict
+import hashlib
+import random
+import re
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+from .models import ExperimentRecord, SplitResult, SplitTier
+
+
+def _strip_docstrings_and_comments(tree: ast.AST, raw_src: str) -> str:
+    """Return AST-unparsed or comment/docstring-free source representation for pattern auditing."""
+    docstring_lines: set = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if (
+                node.body
+                and isinstance(node.body[0], ast.Expr)
+                and isinstance(node.body[0].value, ast.Constant)
+                and isinstance(node.body[0].value.value, str)
+            ):
+                doc_node = node.body[0]
+                start = getattr(doc_node, "lineno", 0)
+                end = getattr(doc_node, "end_lineno", start)
+                for ln in range(start, end + 1):
+                    docstring_lines.add(ln)
+
+    cleaned: List[str] = []
+    for idx, line in enumerate(raw_src.splitlines(), start=1):
+        if idx in docstring_lines:
+            continue
+        cleaned.append(line.split("#", 1)[0])
+    return "\n".join(cleaned)
+
+
+def audit_python_source(
+    src: str,
+    *,
+    parent_src: Optional[str] = None,
+    narrow_patterns: Sequence[str] = (),
+    public_corpus_blob: Optional[str] = None,
+    min_corpus_support: int = 5,
+    ignore_literal_words: Iterable[str] = (),
+) -> Dict[str, Any]:
+    """Compute AST branch complexity, docstring-free narrow pattern hits, and corpus support."""
+    try:
+        tree = ast.parse(src)
+    except SyntaxError as exc:
+        return {
+            "parse_ok": False,
+            "error": str(exc),
+            "ast_branches": None,
+            "delta_ast_branches": None,
+            "narrow_pattern_hits": 0,
+            "low_support_literals": 0,
+            "source_sha256": hashlib.sha256(src.encode("utf-8")).hexdigest(),
+        }
+
+    def _profile(ast_tree: ast.AST, text: str) -> Tuple[int, set]:
+        branches = 0
+        literals: set = set()
+        for node in ast.walk(ast_tree):
+            if isinstance(node, (ast.If, ast.IfExp)):
+                branches += 1
+            elif isinstance(node, ast.BoolOp):
+                branches += max(1, len(node.values) - 1)
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                val = node.value.strip().lower()
+                if 4 <= len(val) <= 48 and re.fullmatch(r"[a-z0-9][a-z0-9 \-_]+[a-z0-9]", val):
+                    literals.add(val)
+        return branches, literals
+
+    ast_branches, str_literals = _profile(tree, src)
+    code_clean = _strip_docstrings_and_comments(tree, src)
+    narrow_hits = sum(1 for pat in narrow_patterns if re.search(pat, code_clean, flags=re.I))
+
+    delta_branches: Optional[int] = None
+    low_support = 0
+    low_support_samples: List[str] = []
+
+    if parent_src is not None:
+        try:
+            p_tree = ast.parse(parent_src)
+            p_branches, p_literals = _profile(p_tree, parent_src)
+            delta_branches = ast_branches - p_branches
+            added = sorted(str_literals - p_literals)
+            if public_corpus_blob is not None and added:
+                corpus_low = public_corpus_blob.lower()
+                ignore_set = {w.lower() for w in ignore_literal_words}
+                for lit in added:
+                    if set(lit.split()) & ignore_set:
+                        continue
+                    hits = corpus_low.count(lit)
+                    if hits < min_corpus_support:
+                        low_support += 1
+                        if len(low_support_samples) < 8:
+                            low_support_samples.append(f"{lit}({hits})")
+        except SyntaxError:
+            pass
+
+    return {
+        "parse_ok": True,
+        "lines": len(src.splitlines()),
+        "ast_branches": ast_branches,
+        "delta_ast_branches": delta_branches,
+        "narrow_pattern_hits": narrow_hits,
+        "low_support_literals": low_support,
+        "low_support_samples": low_support_samples,
+        "source_sha256": hashlib.sha256(src.encode("utf-8")).hexdigest(),
+    }
+
+
+def stratified_paired_bootstrap(
+    cand_per_task: Dict[str, Dict[str, Any]],
+    parent_per_task: Dict[str, Dict[str, Any]],
+    *,
+    n_boot: int = 2000,
+    seed: int = 42,
+    domain_weights: Optional[Dict[str, float]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Domain-stratified equal-weight paired bootstrap vs parent.
+
+    Preserves official multi-domain equal-weight evaluation even when domains have
+    unequal task counts (e.g. 30 ALF / 60 WS / 60 HP).
+    """
+    common = sorted(set(cand_per_task) & set(parent_per_task))
+    if not common:
+        return None
+
+    by_domain: Dict[str, List[float]] = defaultdict(list)
+    wins = losses = ties = 0
+    for tid in common:
+        c_row = cand_per_task[tid]
+        p_row = parent_per_task[tid]
+        dom = str(c_row.get("domain") or p_row.get("domain") or "default")
+        diff = float(c_row["score"]) - float(p_row["score"])
+        by_domain[dom].append(diff)
+        if diff > 1e-6:
+            wins += 1
+        elif diff < -1e-6:
+            losses += 1
+        else:
+            ties += 1
+
+    domains = sorted(by_domain.keys())
+    if domain_weights:
+        w_raw = {d: float(domain_weights.get(d, 0.0)) for d in domains}
+        w_sum = sum(w_raw.values()) or 1.0
+        weights = {d: w_raw[d] / w_sum for d in domains}
+    else:
+        weights = {d: 1.0 / len(domains) for d in domains}
+
+    point_delta = sum(
+        weights[d] * (sum(by_domain[d]) / len(by_domain[d]))
+        for d in domains
+    )
+
+    if wins == 0 and losses == 0:
+        return {
+            "n": len(common),
+            "domains": len(domains),
+            "wins": 0,
+            "ties": ties,
+            "losses": 0,
+            "weighted_delta": 0.0,
+            "ci95_low": 0.0,
+            "ci95_high": 0.0,
+        }
+
+    rng = random.Random(seed)
+    boot_vals: List[float] = []
+    for _ in range(n_boot):
+        acc = 0.0
+        for d in domains:
+            diffs_d = by_domain[d]
+            k = len(diffs_d)
+            acc += weights[d] * (sum(diffs_d[rng.randrange(k)] for _ in range(k)) / k)
+        boot_vals.append(acc)
+    boot_vals.sort()
+    ci_lo = boot_vals[int(0.025 * n_boot)]
+    ci_hi = boot_vals[int(0.975 * n_boot)]
+
+    return {
+        "n": len(common),
+        "domains": len(domains),
+        "wins": wins,
+        "ties": ties,
+        "losses": losses,
+        "weighted_delta": round(point_delta, 6),
+        "ci95_low": round(ci_lo, 6),
+        "ci95_high": round(ci_hi, 6),
+    }
+
+
+def compute_tier_score(
+    record: ExperimentRecord,
+    tier: SplitTier,
+    *,
+    std_penalty: float = 0.02,
+    gen_gap_penalty: float = 0.20,
+    rule_penalty: float = 0.005,
+) -> Optional[float]:
+    """Compute regularized score strictly within ONE split tier (never cross-tier)."""
+    sp = record.get_split(tier)
+    if not sp or not sp.complete or sp.mean_score is None:
+        return None
+    mean_s = float(sp.mean_score)
+    std_s = float(sp.cross_domain_std) if sp.cross_domain_std is not None else 0.0
+
+    # Generalization gap is measured against explore split when evaluating audit/lockbox
+    gen_gap = 0.0
+    if tier in (SplitTier.AUDIT, SplitTier.LOCKBOX):
+        exp_sp = record.get_split(SplitTier.EXPLORE)
+        if exp_sp and exp_sp.complete and exp_sp.mean_score is not None:
+            gen_gap = max(0.0, float(exp_sp.mean_score) - mean_s)
+
+    pen_rules = float(record.narrow_pattern_hits + record.low_support_literals)
+    return round(
+        mean_s - gen_gap_penalty * gen_gap - std_penalty * std_s - rule_penalty * pen_rules,
+        6,
+    )
+
+
+def evaluate_promotion_gate(
+    cand: ExperimentRecord,
+    parent: Optional[ExperimentRecord],
+    *,
+    min_ci95_low_for_complexity_add: float = -0.005,
+    domain_weights: Optional[Dict[str, float]] = None,
+) -> Dict[str, Any]:
+    """Strict same-tier promotion decision vs parent.
+
+    Guarantees that a candidate NEVER passes by comparing its `explore` score against
+    its parent's harder `audit` score.
+    """
+    if cand.narrow_pattern_hits > 0:
+        return {
+            "gate": "BLOCKED_NARROW_PATTERNS",
+            "compared_tier": None,
+            "paired": None,
+            "delta_ast_branches": None,
+            "reason": f"Found {cand.narrow_pattern_hits} narrow overfit pattern hit(s)",
+        }
+
+    if parent is None:
+        has_audit = bool(cand.get_split(SplitTier.AUDIT) and cand.get_split(SplitTier.AUDIT).complete)
+        return {
+            "gate": "ELIGIBLE_AUDIT" if has_audit else "ELIGIBLE_EXPLORE_ONLY",
+            "compared_tier": SplitTier.AUDIT.value if has_audit else SplitTier.EXPLORE.value,
+            "paired": None,
+            "delta_ast_branches": None,
+            "reason": "Root / baseline candidate",
+        }
+
+    delta_ast: Optional[int] = None
+    if cand.ast_branches is not None and parent.ast_branches is not None:
+        delta_ast = cand.ast_branches - parent.ast_branches
+
+    # Select ONLY the highest split tier completed by BOTH candidate and parent
+    common_tier: Optional[SplitTier] = None
+    for tier in (SplitTier.AUDIT, SplitTier.EXPLORE):
+        c_sp = cand.get_split(tier)
+        p_sp = parent.get_split(tier)
+        if (
+            c_sp and c_sp.complete and c_sp.mean_score is not None
+            and p_sp and p_sp.complete and p_sp.mean_score is not None
+        ):
+            common_tier = tier
+            break
+
+    if common_tier is None:
+        return {
+            "gate": "PENDING_SAME_SPLIT_AUDIT",
+            "compared_tier": None,
+            "paired": None,
+            "delta_ast_branches": delta_ast,
+            "reason": "Candidate and parent share no completed common evaluation split",
+        }
+
+    c_sp = cand.get_split(common_tier)
+    p_sp = parent.get_split(common_tier)
+    assert c_sp is not None and p_sp is not None and c_sp.mean_score is not None and p_sp.mean_score is not None
+
+    paired = None
+    if c_sp.per_task and p_sp.per_task:
+        paired = stratified_paired_bootstrap(
+            c_sp.per_task,
+            p_sp.per_task,
+            domain_weights=domain_weights,
+        )
+
+    score_delta = float(c_sp.mean_score) - float(p_sp.mean_score)
+
+    # Hard rule 1: if same-tier score failed to beat parent while AST branches grew -> BLOCK
+    if score_delta <= 1e-6 and (delta_ast or 0) > 0:
+        return {
+            "gate": "BLOCKED_FLAT_OR_REGRESSED_COMPLEXITY",
+            "compared_tier": common_tier.value,
+            "paired": paired,
+            "delta_ast_branches": delta_ast,
+            "reason": (
+                f"Same-tier ({common_tier.value}) delta {score_delta:+.4f} <= 0 "
+                f"while AST branches increased by {delta_ast:+d}"
+            ),
+        }
+
+    # Hard rule 2: if paired bootstrap shows significant regression -> BLOCK
+    if paired is not None and paired["ci95_high"] < 0.0:
+        return {
+            "gate": "BLOCKED_STATISTICAL_REGRESSION",
+            "compared_tier": common_tier.value,
+            "paired": paired,
+            "delta_ast_branches": delta_ast,
+            "reason": (
+                f"Paired 95% CI on {common_tier.value} is strictly negative "
+                f"[{paired['ci95_low']:+.4f}, {paired['ci95_high']:+.4f}]"
+            ),
+        }
+
+    # Hard rule 3: if complexity increased, require CI lower bound not severely negative
+    if paired is not None and (delta_ast or 0) > 0 and paired["ci95_low"] < min_ci95_low_for_complexity_add:
+        return {
+            "gate": "BLOCKED_NOISY_COMPLEXITY",
+            "compared_tier": common_tier.value,
+            "paired": paired,
+            "delta_ast_branches": delta_ast,
+            "reason": (
+                f"AST branches grew by {delta_ast:+d} with wide downside CI95_low={paired['ci95_low']:+.4f}"
+            ),
+        }
+
+    gate_label = "ELIGIBLE_AUDIT" if common_tier == SplitTier.AUDIT else "ELIGIBLE_EXPLORE_ONLY"
+    return {
+        "gate": gate_label,
+        "compared_tier": common_tier.value,
+        "paired": paired,
+        "delta_ast_branches": delta_ast,
+        "reason": f"Passed same-tier ({common_tier.value}) gate with delta {score_delta:+.4f}",
+    }
+
+
+def select_audit_champion(
+    records: Sequence[ExperimentRecord],
+    gate_by_id: Dict[str, Dict[str, Any]],
+) -> Optional[ExperimentRecord]:
+    """Select global champion strictly from Audit-verified eligible candidates."""
+    eligible: List[Tuple[Tuple[float, float, float], ExperimentRecord]] = []
+    for rec in records:
+        if rec.status != "COMPLETED":
+            continue
+        gate = gate_by_id.get(rec.exp_id, {}).get("gate", "")
+        if gate != "ELIGIBLE_AUDIT":
+            continue
+        audit_sp = rec.get_split(SplitTier.AUDIT)
+        audit_reg = compute_tier_score(rec, SplitTier.AUDIT)
+        if audit_sp is None or not audit_sp.complete or audit_sp.mean_score is None or audit_reg is None:
+            continue
+        neg_std = -(float(audit_sp.cross_domain_std) if audit_sp.cross_domain_std is not None else 9.0)
+        eligible.append(((audit_reg, float(audit_sp.mean_score), neg_std), rec))
+    if not eligible:
+        return None
+    eligible.sort(key=lambda item: item[0], reverse=True)
+    return eligible[0][1]

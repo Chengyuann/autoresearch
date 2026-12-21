@@ -1,0 +1,91 @@
+# AutoResearch vNext
+
+一套面向机器学习竞赛与代码自演进任务的**融合型自动研究框架**。它在三套长期实跑的自动研究系统实践复盘之上重构而成，融合了**异步任务托管、轻量权限与配额守卫、三层零泄漏同层盲测评估、反事实差分快筛与单一事件流编译**，全部核心模块基于 Python 标准库实现，零重型第三方依赖。
+
+---
+
+## 为什么需要这套融合方案
+
+在多场长期无人值守实验中，我们先后验证过三类不同风格的自动研究系统，它们各自跑通了关键环节，也都暴露了明确的结构短板：
+
+| 演进路线 | 跑通的优势机制 | 暴露的典型问题 | 本仓库的融合取舍 |
+| :--- | :--- | :--- | :--- |
+| **路线 A（重审计多代理型）** | 规划者与凭证执行者分离、冻结评估器校验、免费算力按秒核算、脱敏归档 | 根目录堆积两千多个临时脚本、无 Git、单轮数十个审计文件、大文本日志膨胀并停用原设计引擎 | **保留**权限分离、冻结文件 SHA-256 校验与配额守卫；**砍掉**繁重文本仪式与无限追加日志 |
+| **路线 B（轻量异步托管型）** | 独立后台任务进程（资源互斥、ID 去重、超时即停）、静默巡检、GPU 耗尽自动切 CPU 分支、账号隔离 | 无 Git、冲刺期绕开旧记录表退回单文件 JSON、缺独立本地盲测防线导致线下涨而公榜跌 | **保留** `JobSupervisor` 异步执行与静默调度模式；**补齐** Git 快照绑定、自动事件记录与盲测防线 |
+| **路线 C（代码反过拟合型）** | 三层零泄漏划分、AST 复杂度检查、反事实 CPU 回放差分加速、自动编译 73 行摘要 | 缺外层定时守护、跨测试集混比导致排名倒挂与退化误放行、单文件复制膨胀、零正式线上提交 | **保留**三层盲测、差分快筛与浓缩摘要；**彻底修复**跨层混比、分层等权抽样、Canary 覆盖与 UCB 调度 |
+
+完整脱敏复盘见 [docs/RETROSPECTIVE_AND_DESIGN_RULES.md](docs/RETROSPECTIVE_AND_DESIGN_RULES.md)，四层架构详解见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，新项目 30 分钟接入步骤见 [docs/ADOPTION_CHECKLIST.md](docs/ADOPTION_CHECKLIST.md)。
+
+---
+
+## 核心特性
+
+1. **零阻塞异步任务托管（`autoresearch_core/job_runner.py`）**  
+   文件锁、按 `resource` 互斥防重复启动、按 `job_id` 幂等、独立进程组超时终止、不盲目自动重试；退出时自动把结果与失败类型（`TRANSIENT_INFRA` / `CODE_OR_CONTRACT` / `METHOD_REFUTED`）写入 `job_events.jsonl`，彻底告别需要代理手工记账导致的记录断档。
+2. **严格同层盲测与统计准入（`autoresearch_core/evaluator.py`）**  
+   - **严禁跨测试集混比**：`explore` 层只与 `explore` 层对比，`audit` 层只与 `audit` 层对比；父子比较只取双方都跑完的最高公共测试集，缺少公共集时直接返回 `PENDING_SAME_SPLIT_AUDIT`；全局冠军硬性要求通过 `audit` 层。
+   - **按域分层等权配对 Bootstrap**：不同领域题量不等时（如 30/60/60），仍在域内重采样后按官方等权聚合计算 95% 置信区间，并把置信区间下界接入晋升检查。
+   - **真正的 AST 文档字符串剥离**：通过抽象语法树节点定位并剔除真实 docstring 与注释后再做复杂度与窄规则审查。
+3. **带强制活体抽检的反事实差分快筛（`autoresearch_core/diff_replay.py`）**  
+   Stage-0 在 CPU 上校验父算法自证一致与候选逐步骤不变性；只要域内源码哈希变化，即便 Stage-0 判定零差异，也会强制抽取活体 Canary 同时核对**最终得分**与**行为轨迹摘要**，任一漂移立即作废整域继承并回退全量运行。
+4. **单一事实源与浓缩研究简报（`autoresearch_core/ledger.py`）**  
+   以追加式 `events.jsonl` 作为唯一权威状态，接入真正生效的 UCB + 成本惩罚 + 停滞降权调度、统一 `proposal_id`、自动过期超时在跑任务、以及“已过多次盲审却零正式提交”里程碑提醒；单向自动编译不到 100 行的 `NEXT_RESEARCH_PACKET.md`。
+5. **轻量安全与版本守卫（`autoresearch_core/security.py`）**  
+   提供冻结文件 SHA-256 核验、敏感字段与私钥扫描、每次运行独立随机盐匿名化、Git 工作区干净与提交哈希校验、以及每日/总量/GPU 并发配额预检。
+
+---
+
+## 目录结构
+
+```text
+autoresearch/
+├── autoresearch_core/
+│   ├── models.py          # 强类型数据结构（SplitTier / FailureClass / ExperimentRecord 等）
+│   ├── security.py        # 冻结校验、敏感扫描、随机盐匿名化、Git 快照与配额守卫
+│   ├── job_runner.py      # 异步后台任务托管器（互斥、幂等、超时终止、自动写事件流）
+│   ├── evaluator.py       # 同层盲测晋升、按域分层 Bootstrap、AST 复杂度审查
+│   ├── diff_replay.py     # 反事实差分计划与源码变更强制 Canary 双重核验
+│   ├── ledger.py          # 单一事实源、UCB/停滞调度与 <100 行 Packet 自动编译
+│   └── cli.py             # 统一命令行入口
+├── configs/
+│   └── project_spec.example.json
+├── templates/
+│   └── AGENTS.template.md
+├── docs/
+│   ├── ARCHITECTURE.md
+│   ├── RETROSPECTIVE_AND_DESIGN_RULES.md
+│   └── ADOPTION_CHECKLIST.md
+└── tests/
+    └── test_autoresearch_core.py
+```
+
+---
+
+## 快速开始
+
+需要 Python 3.9 及以上版本，核心运行不依赖第三方包。
+
+```bash
+# 1. 在新项目目录初始化自动研究状态
+python3 -m autoresearch_core.cli init --root /path/to/your_project --spec configs/project_spec.example.json
+
+# 2. 托管任意超过 30 秒的训练或评测命令到后台独立进程
+python3 -m autoresearch_core.cli job start \
+  --root /path/to/your_project \
+  --id exp01-train-v1 \
+  --resource gpu-slot-0 \
+  --timeout 3600 \
+  -- python3 train.py
+
+# 3. 查看在跑与历史作业（纯本地读取，不触发远端请求）
+python3 -m autoresearch_core.cli job list --root /path/to/your_project
+
+# 4. 生成/刷新 <100 行的 NEXT_RESEARCH_PACKET.md 与 graph.json
+python3 -m autoresearch_core.cli snapshot --root /path/to/your_project
+
+# 5. 正式提交前执行 Git 干净度、冻结文件哈希与配额预检
+python3 -m autoresearch_core.cli verify-submit --root /path/to/your_project --daily-used 1 --total-used 1
+
+# 6. 运行全套单元测试与回归测试
+python3 -m pytest -v
+```

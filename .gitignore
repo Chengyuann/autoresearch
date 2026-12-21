@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+dist/
+build/
+
+# Runtime artifacts & local jobs
+.autoresearch/
+*.log
+*.lock
+*.sock
+*.tmp
+
+# Secrets & credentials
+.env
+.env.*
+*secret*
+*credential*
+*token*
+*.pem
+*.key
+
+# Local machine internal audit reports (not uploaded to GitHub)
+reports/
+.DS_Store
