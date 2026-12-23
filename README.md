@@ -14,7 +14,7 @@
 | **路线 B（轻量异步托管型）** | 独立后台任务进程（资源互斥、ID 去重、超时即停）、静默巡检、GPU 耗尽自动切 CPU 分支、账号隔离 | 无 Git、冲刺期绕开旧记录表退回单文件 JSON、缺独立本地盲测防线导致线下涨而公榜跌 | **保留** `JobSupervisor` 异步执行与静默调度模式；**补齐** Git 快照绑定、自动事件记录与盲测防线 |
 | **路线 C（代码反过拟合型）** | 三层零泄漏划分、AST 复杂度检查、反事实 CPU 回放差分加速、自动编译 73 行摘要 | 缺外层定时守护、跨测试集混比导致排名倒挂与退化误放行、单文件复制膨胀、零正式线上提交 | **保留**三层盲测、差分快筛与浓缩摘要；**彻底修复**跨层混比、分层等权抽样、Canary 覆盖与 UCB 调度 |
 
-完整脱敏复盘见 [docs/RETROSPECTIVE_AND_DESIGN_RULES.md](docs/RETROSPECTIVE_AND_DESIGN_RULES.md)，四层架构详解见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，新项目 30 分钟接入步骤见 [docs/ADOPTION_CHECKLIST.md](docs/ADOPTION_CHECKLIST.md)。
+完整脱敏复盘见 [docs/RETROSPECTIVE_AND_DESIGN_RULES.md](docs/RETROSPECTIVE_AND_DESIGN_RULES.md)，四层架构详解见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，新项目 30 分钟接入步骤见 [docs/ADOPTION_CHECKLIST.md](docs/ADOPTION_CHECKLIST.md)，**双 Agent 长期免干预 `1+1>2` 协作协议**见 [docs/DUAL_AGENT_PROTOCOL.md](docs/DUAL_AGENT_PROTOCOL.md)。
 
 ---
 
