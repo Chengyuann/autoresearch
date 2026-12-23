@@ -20,18 +20,20 @@
 
 ## 核心特性
 
-1. **零阻塞异步任务托管（`autoresearch_core/job_runner.py`）**  
-   文件锁、按 `resource` 互斥防重复启动、按 `job_id` 幂等、独立进程组超时终止、不盲目自动重试；退出时自动把结果与失败类型（`TRANSIENT_INFRA` / `CODE_OR_CONTRACT` / `METHOD_REFUTED`）写入 `job_events.jsonl`，彻底告别需要代理手工记账导致的记录断档。
+1. **零阻塞异步任务托管与看守作业拦截（`autoresearch_core/job_runner.py`）**  
+   文件锁、按 `resource` 互斥防重复启动、按 `job_id` 幂等、独立进程组超时终止、不盲目自动重试；自动把作业分类为 `compute` / `test` / `io` / `watcher`，默认拦截浪费槽位的长时轮询看守作业（`blocked_watcher_job`）；退出时自动把结果与失败类型（`TRANSIENT_INFRA` / `CODE_OR_CONTRACT` / `METHOD_REFUTED`）写入 `job_events.jsonl`。
 2. **严格同层盲测与统计准入（`autoresearch_core/evaluator.py`）**  
    - **严禁跨测试集混比**：`explore` 层只与 `explore` 层对比，`audit` 层只与 `audit` 层对比；父子比较只取双方都跑完的最高公共测试集，缺少公共集时直接返回 `PENDING_SAME_SPLIT_AUDIT`；全局冠军硬性要求通过 `audit` 层。
    - **按域分层等权配对 Bootstrap**：不同领域题量不等时（如 30/60/60），仍在域内重采样后按官方等权聚合计算 95% 置信区间，并把置信区间下界接入晋升检查。
    - **真正的 AST 文档字符串剥离**：通过抽象语法树节点定位并剔除真实 docstring 与注释后再做复杂度与窄规则审查。
 3. **带强制活体抽检的反事实差分快筛（`autoresearch_core/diff_replay.py`）**  
    Stage-0 在 CPU 上校验父算法自证一致与候选逐步骤不变性；只要域内源码哈希变化，即便 Stage-0 判定零差异，也会强制抽取活体 Canary 同时核对**最终得分**与**行为轨迹摘要**，任一漂移立即作废整域继承并回退全量运行。
-4. **单一事实源与浓缩研究简报（`autoresearch_core/ledger.py`）**  
-   以追加式 `events.jsonl` 作为唯一权威状态，接入真正生效的 UCB + 成本惩罚 + 停滞降权调度、统一 `proposal_id`、自动过期超时在跑任务、以及“已过多次盲审却零正式提交”里程碑提醒；单向自动编译不到 100 行的 `NEXT_RESEARCH_PACKET.md`。
+4. **单一事实源、硬停滞预算切断与待审背压限流（`autoresearch_core/ledger.py`）**  
+   以追加式 `events.jsonl` 作为唯一权威状态，接入 UCB + 成本惩罚 + 停滞硬切断（`STAGNATION_LOCKED`，连续零收益达到上限自动把该分支预算上限归零，除非切换分支或提交 `structural_pivot`）、待审背压限流（`PENDING_SAME_SPLIT_AUDIT` 积压达阈值时阻止开启新探索并强制先认证冻结 Tier-2 `audit`）、统一 `proposal_id`、自动过期超时在跑任务、以及“已过多次盲审却零正式提交”里程碑提醒；单向自动编译不到 100 行的 `NEXT_RESEARCH_PACKET.md`。
 5. **轻量安全与版本守卫（`autoresearch_core/security.py`）**  
    提供冻结文件 SHA-256 核验、敏感字段与私钥扫描、每次运行独立随机盐匿名化、Git 工作区干净与提交哈希校验、以及每日/总量/GPU 并发配额预检。
+6. **内置 Field Benchmark v1 实战自测基准（`autoresearch_core/bench.py`）**  
+   通过 `autoresearch bench --window-hours 12` 自动从 Git 历史、`events.jsonl`、`job_events.jsonl` 与可选 Token/群聊日志计算 **6 大硬指标（有效建模代码占比 MSR、认证产出转化率 CYR、算力有效训练比 ECR、单位提分 Token 成本 TPC、真自进化复用与停滞逃逸 RSI、协作通信摩擦 CFI）** 与 **2 条反刷分惩罚项（反无涨分代码/单测膨胀、反零正式提交或长期无认证冠军封顶）**，可直接用于横向测评不同模型与多代理协作策略的真实科研效率。
 
 ---
 
@@ -42,10 +44,11 @@ autoresearch/
 ├── autoresearch_core/
 │   ├── models.py          # 强类型数据结构（SplitTier / FailureClass / ExperimentRecord 等）
 │   ├── security.py        # 冻结校验、敏感扫描、随机盐匿名化、Git 快照与配额守卫
-│   ├── job_runner.py      # 异步后台任务托管器（互斥、幂等、超时终止、自动写事件流）
+│   ├── job_runner.py      # 异步后台任务托管器（互斥、幂等、看守作业拦截、自动写事件流）
 │   ├── evaluator.py       # 同层盲测晋升、按域分层 Bootstrap、AST 复杂度审查
 │   ├── diff_replay.py     # 反事实差分计划与源码变更强制 Canary 双重核验
-│   ├── ledger.py          # 单一事实源、UCB/停滞调度与 <100 行 Packet 自动编译
+│   ├── ledger.py          # 单一事实源、UCB/硬停滞切断、待审背压限流与 <100 行 Packet 编译
+│   ├── bench.py           # Field Benchmark v1 实战效率与 RSI 质量自动测评引擎
 │   └── cli.py             # 统一命令行入口
 ├── configs/
 │   └── project_spec.example.json
@@ -83,9 +86,15 @@ python3 -m autoresearch_core.cli job list --root /path/to/your_project
 # 4. 生成/刷新 <100 行的 NEXT_RESEARCH_PACKET.md 与 graph.json
 python3 -m autoresearch_core.cli snapshot --root /path/to/your_project
 
-# 5. 正式提交前执行 Git 干净度、冻结文件哈希与配额预检
+# 5. 启动新实验前检查停滞硬切断与待审背压准入
+python3 -m autoresearch_core.cli admit --root /path/to/your_project --branch b2_structured_features
+
+# 6. 运行过去 12 小时的 Field Benchmark v1 实战效率与 RSI 体检
+python3 -m autoresearch_core.cli bench --root /path/to/your_project --window-hours 12
+
+# 7. 正式提交前执行 Git 干净度、冻结文件哈希与配额预检
 python3 -m autoresearch_core.cli verify-submit --root /path/to/your_project --daily-used 1 --total-used 1
 
-# 6. 运行全套单元测试与回归测试
+# 8. 运行全套单元测试与回归测试
 python3 -m pytest -v
 ```

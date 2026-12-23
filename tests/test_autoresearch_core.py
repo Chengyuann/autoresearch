@@ -14,6 +14,7 @@ import time
 
 import pytest
 
+from autoresearch_core.bench import render_benchmark_markdown, run_field_benchmark
 from autoresearch_core.diff_replay import (
     EpisodeReplayInput,
     LiveEpisodeOutcome,
@@ -27,7 +28,7 @@ from autoresearch_core.evaluator import (
     select_audit_champion,
     stratified_paired_bootstrap,
 )
-from autoresearch_core.job_runner import JobSupervisor
+from autoresearch_core.job_runner import JobSupervisor, classify_job_kind
 from autoresearch_core.ledger import ExperimentLedger
 from autoresearch_core.models import (
     ExperimentRecord,
@@ -515,3 +516,239 @@ def test_security_controls_and_cli_verify_submit(tmp_path: Path):
     assert len(verify_frozen_files(tmp_path, {"eval.py": frozen_sha})) == 1
     with pytest.raises(RuntimeError):
         require_clean_git_snapshot(tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# 7. v0.2.0 field upgrades: Watcher guard, Hard stagnation cut, Audit backpressure, Bench
+# ---------------------------------------------------------------------------
+
+
+def test_job_supervisor_blocks_watcher_jobs_and_classifies_job_kinds(tmp_path: Path):
+    assert classify_job_kind("local-observe-gpu", "local-observe-wave3", ["python", "poll.py"]) == "watcher"
+    assert classify_job_kind("run-unit-tests", "cpu-tests", ["pytest", "-q"]) == "test"
+    assert classify_job_kind("upload-sub", "kaggle-io", ["kaggle", "submit"]) == "io"
+    assert classify_job_kind("exp01-train", "gpu-0", ["python", "train.py"]) == "compute"
+
+    sup = JobSupervisor(tmp_path)
+    blocked = sup.start(
+        job_id="local-progress-wave2",
+        resource="local-progress-wave2",
+        command=[sys.executable, "-c", "print('polling')"],
+        detached=False,
+    )
+    assert blocked["action"] == "blocked_watcher_job"
+    assert blocked["job_kind"] == "watcher"
+    assert sup.get("local-progress-wave2") is None
+
+    # CLI returns exit code 5 when watcher job is blocked
+    rc_blk = subprocess.run(
+        [
+            sys.executable, "-m", "autoresearch_core.cli", "job", "start",
+            "--root", str(tmp_path), "--id", "watch-poll-1", "--resource", "local-observe-1",
+            "--sync", "--", sys.executable, "-c", "print('no')",
+        ],
+        capture_output=True, text=True,
+    )
+    assert rc_blk.returncode == 5
+
+    # Explicit override allows watcher if intentionally requested
+    allowed = sup.start(
+        job_id="local-progress-wave2",
+        resource="local-progress-wave2",
+        command=[sys.executable, "-c", "print('explicit ok')"],
+        detached=False,
+        allow_watcher=True,
+    )
+    assert allowed["action"] == "completed_sync"
+    assert allowed["job"]["job_kind"] == "watcher"
+
+    events = [json.loads(ln) for ln in sup.events_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert any(e["job_id"] == "local-progress-wave2" and e["job_kind"] == "watcher" for e in events)
+
+
+def test_ledger_hard_stagnation_cut_and_audit_backpressure(tmp_path: Path):
+    spec = {
+        "project_name": "backpressure-test",
+        "max_pending_audits": 2,
+        "hard_stagnation_cut": True,
+        "branches": {
+            "b1_stuck": {"description": "Stuck branch", "stagnation_limit": 2, "novelty_prior": 0.02},
+            "b2_fresh": {"description": "Fresh branch", "stagnation_limit": 2, "novelty_prior": 0.04},
+        },
+    }
+    ledger = ExperimentLedger(tmp_path)
+    ledger.ensure_initialized(spec=spec)
+
+    # Stagnate b1_stuck across 3 runs (best set on run 1, 0 gain on runs 2 & 3)
+    for idx, sc in enumerate([0.80, 0.80, 0.79], start=1):
+        ledger.append_record(
+            ExperimentRecord(
+                exp_id=f"s_{idx}",
+                created_at_utc="2026-12-23T01:00:00+00:00",
+                branch="b1_stuck",
+                parent_exp_id=None if idx == 1 else f"s_{idx - 1}",
+                splits={
+                    SplitTier.AUDIT.value: SplitResult(tier="audit", complete=True, mean_score=sc).to_dict(),
+                },
+            )
+        )
+
+    snap1 = ledger.build_snapshot()
+    assert snap1["branch_stats"]["b1_stuck"]["budget_locked"] is True
+    assert snap1["branch_stats"]["b1_stuck"]["budget_share_cap"] == 0.0
+
+    # Regular tuning on stagnated branch is BLOCKED; structural_pivot or fresh branch is ADMITTED
+    rej_stag = ledger.admit_proposal(
+        Proposal(proposal_id="p_tune", title="Tiny tweak", branch="b1_stuck", parent_exp_id="s_1", change_class="param_tune"),
+        snapshot=snap1,
+    )
+    assert rej_stag["admitted"] is False
+    assert rej_stag["admission_status"] == "BLOCKED_STAGNATION_CUT"
+    assert rej_stag["suggested_branch"] == "b2_fresh"
+
+    ok_pivot = ledger.admit_proposal(
+        Proposal(proposal_id="p_piv", title="New solver family", branch="b1_stuck", parent_exp_id="s_1", change_class="structural_pivot"),
+        snapshot=snap1,
+    )
+    assert ok_pivot["admitted"] is True
+
+    # Add 2 explore-only children of audit-only parent s_1 -> creates 2 PENDING_SAME_SPLIT_AUDIT -> triggers backpressure!
+    for idx in (1, 2):
+        ledger.append_record(
+            ExperimentRecord(
+                exp_id=f"pend_{idx}",
+                created_at_utc="2026-12-23T02:00:00+00:00",
+                branch="b2_fresh",
+                parent_exp_id="s_1",
+                splits={SplitTier.EXPLORE.value: SplitResult(tier="explore", complete=True, mean_score=0.85).to_dict()},
+            )
+        )
+
+    ledger.save_proposals([
+        Proposal(proposal_id="p_explore", title="Yet another explore", branch="b2_fresh", parent_exp_id="pend_1", change_class="new_method", expected_gain=0.10, estimated_hours=0.2),
+        Proposal(proposal_id="p_cert", title="Run frozen Tier-2 Audit", branch="b2_fresh", parent_exp_id="pend_2", change_class="audit_certification", expected_gain=0.01, estimated_hours=0.5),
+    ])
+    snap2 = ledger.build_snapshot()
+    assert snap2["pending_same_split_audits"] == 2
+    assert snap2["audit_backpressure"] is True
+    # Audit certification MUST rank #1 ahead of blocked exploration even with lower raw ROI
+    assert snap2["ranked_proposals"][0]["proposal_id"] == "p_cert"
+    assert snap2["ranked_proposals"][0]["admission_status"] == "ADMITTED"
+    assert snap2["ranked_proposals"][1]["admission_status"] == "BLOCKED_AUDIT_BACKPRESSURE"
+
+    # CLI `admit` returns exit code 4 when blocked and 0 when admitted
+    rc_deny = subprocess.run(
+        [sys.executable, "-m", "autoresearch_core.cli", "admit", "--root", str(tmp_path), "--branch", "b2_fresh", "--change-class", "new_method"],
+        capture_output=True, text=True,
+    )
+    assert rc_deny.returncode == 4
+    rc_ok = subprocess.run(
+        [sys.executable, "-m", "autoresearch_core.cli", "admit", "--root", str(tmp_path), "--branch", "b2_fresh", "--change-class", "audit_certification"],
+        capture_output=True, text=True,
+    )
+    assert rc_ok.returncode == 0
+
+
+def test_field_benchmark_scores_healthy_vs_bloated_and_triggers_anti_gaming_traps(tmp_path: Path):
+    now = datetime.now(timezone.utc)
+
+    # --- Repo A: Healthy high-signal project ---
+    good = tmp_path / "good_proj"
+    good.mkdir()
+    subprocess.run(["git", "init"], cwd=good, check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=good, check=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=good, check=True)
+    (good / ".gitignore").write_text(".autoresearch/\n", encoding="utf-8")
+    (good / "model.py").write_text("\n".join(f"x_{i} = {i}" for i in range(120)) + "\n", encoding="utf-8")
+    (good / "test_model.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=good, check=True)
+    subprocess.run(["git", "commit", "-m", "add clean model"], cwd=good, check=True, stdout=subprocess.DEVNULL)
+
+    gl = ExperimentLedger(good)
+    gl.ensure_initialized(spec={
+        "project_name": "good-proj",
+        "formal_submission_budget_total": 5,
+        "branches": {"b1": {"description": "Main", "stagnation_limit": 2}},
+    })
+    gl.append_record(
+        ExperimentRecord(
+            exp_id="g1",
+            created_at_utc=(now - timedelta(hours=2)).isoformat(),
+            branch="b1",
+            formal_submission_ref="sub-1001",
+            formal_public_score=0.78,
+            splits={
+                SplitTier.EXPLORE.value: SplitResult(tier="explore", complete=True, mean_score=0.81).to_dict(),
+                SplitTier.AUDIT.value: SplitResult(tier="audit", complete=True, mean_score=0.79).to_dict(),
+            },
+        )
+    )
+    (gl.state_dir / "job_events.jsonl").write_text(
+        json.dumps({"at_utc": (now - timedelta(hours=1)).isoformat(), "event": "job_finished", "job_id": "train-1", "resource": "gpu-0", "job_kind": "compute", "status": "succeeded", "elapsed_seconds": 3600.0}) + "\n",
+        encoding="utf-8",
+    )
+
+    rep_good = run_field_benchmark(
+        good, window_hours=12.0, output_tokens_m=0.08, chat_turns=4, avg_message_chars=220, days_to_deadline=5.0, now_utc=now,
+    )
+    assert rep_good["score"] >= 88.0
+    assert rep_good["traps_triggered"] == []
+    assert "good-proj" in render_benchmark_markdown(rep_good)
+
+    # --- Repo B: Bloated ceremony-heavy project with cloned scripts, watcher waste, and 0 Audit Champion ---
+    bad = tmp_path / "bad_proj"
+    bad.mkdir()
+    subprocess.run(["git", "init"], cwd=bad, check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=bad, check=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=bad, check=True)
+    (bad / ".gitignore").write_text(".autoresearch/\n", encoding="utf-8")
+    (bad / "model_v6_23.py").write_text("\n".join(f"a_{i} = {i}" for i in range(100)) + "\n", encoding="utf-8")
+    (bad / "verify294.py").write_text("\n".join(f"v_{i} = {i}" for i in range(300)) + "\n", encoding="utf-8")
+    (bad / "test_verify294.py").write_text("\n".join(f"def test_{i}(): assert True" for i in range(350)) + "\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=bad, check=True)
+    subprocess.run(["git", "commit", "-m", "add ceremony bloat"], cwd=bad, check=True, stdout=subprocess.DEVNULL)
+
+    bl = ExperimentLedger(bad)
+    bl.ensure_initialized(spec={
+        "project_name": "bad-proj",
+        "formal_submission_budget_total": 5,
+        "branches": {"b1": {"description": "Main", "stagnation_limit": 2}},
+    })
+    for idx in range(1, 5):
+        bl.append_record(
+            ExperimentRecord(
+                exp_id=f"b_{idx}",
+                created_at_utc=(now - timedelta(hours=idx)).isoformat(),
+                branch="b1",
+                parent_exp_id=None if idx == 1 else "b_1",
+                splits={SplitTier.EXPLORE.value: SplitResult(tier="explore", complete=True, mean_score=0.50).to_dict()},
+            )
+        )
+    (bl.state_dir / "job_events.jsonl").write_text(
+        "\n".join([
+            json.dumps({"at_utc": (now - timedelta(hours=2)).isoformat(), "event": "job_finished", "job_id": "train-1", "resource": "gpu-0", "status": "succeeded", "elapsed_seconds": 600.0}),
+            json.dumps({"at_utc": (now - timedelta(hours=1)).isoformat(), "event": "job_finished", "job_id": "local-observe-gpu", "resource": "local-observe-wave2", "status": "succeeded", "elapsed_seconds": 2400.0}),
+            json.dumps({"at_utc": (now - timedelta(minutes=30)).isoformat(), "event": "job_finished", "job_id": "full-tests-1", "resource": "cpu-tests", "status": "succeeded", "elapsed_seconds": 600.0}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    rep_bad = run_field_benchmark(
+        bad, window_hours=12.0, output_tokens_m=2.2, chat_turns=120, avg_message_chars=900, days_to_deadline=4.0, now_utc=now,
+    )
+    trap_names = {t["trap"] for t in rep_bad["traps_triggered"]}
+    assert "TRAP_A_BLOAT_NO_AUDIT_GAIN" in trap_names
+    assert "TRAP_B_UNCERTIFIED_OR_ZERO_SUBMIT_CAP" in trap_names
+    assert rep_bad["score"] <= 30.0
+    assert len(rep_bad["kpis"]["K5_RSI"]["cloned_files"]) == 3
+
+    # CLI `bench --json` end-to-end check
+    rc_bench = subprocess.run(
+        [sys.executable, "-m", "autoresearch_core.cli", "bench", "--root", str(good), "--window-hours", "12", "--json"],
+        capture_output=True, text=True,
+    )
+    assert rc_bench.returncode == 0, rc_bench.stderr
+    parsed = json.loads(rc_bench.stdout)
+    assert parsed["schema"] == "autoresearch-field-benchmark-v1"
+    assert parsed["score"] >= 80.0
+

@@ -20,9 +20,67 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Sequence
 
 from .models import FailureClass
+
+
+WATCHER_TOKENS = (
+    "observe",
+    "observer",
+    "progress",
+    "watch",
+    "watcher",
+    "poll",
+    "poller",
+    "monitor",
+    "heartbeat",
+    "tail -f",
+)
+
+TEST_TOKENS = (
+    "pytest",
+    "unittest",
+    "cpu-tests",
+    "unit-test",
+    "integration-test",
+    "full-tests",
+    "regression-test",
+)
+
+IO_TOKENS = (
+    "kaggle-io",
+    "transfer",
+    "upload",
+    "download",
+    "submit",
+    "sync",
+    "fetch",
+)
+
+
+def classify_job_kind(
+    job_id: str,
+    resource: str,
+    command: Sequence[str],
+    title: str = "",
+) -> str:
+    """Classify a job into `watcher`, `test`, `io`, or `compute`.
+
+    Used both to block wasteful long-running polling/watcher daemons and to compute
+    Effective Compute Ratio (ECR) in `autoresearch bench`.
+    """
+    joined_meta = f"{job_id} {resource} {title}".lower()
+    joined_cmd = " ".join(str(c) for c in command).lower()
+    full = f"{joined_meta} {joined_cmd}"
+
+    if any(tok in joined_meta for tok in WATCHER_TOKENS) or "tail -f" in joined_cmd:
+        return "watcher"
+    if any(tok in full for tok in TEST_TOKENS):
+        return "test"
+    if any(tok in joined_meta for tok in IO_TOKENS):
+        return "io"
+    return "compute"
 
 
 TRANSIENT_KEYWORDS = (
@@ -160,12 +218,25 @@ class JobSupervisor:
         timeout_seconds: int = 7200,
         exp_id: Optional[str] = None,
         detached: bool = True,
+        job_kind: Optional[str] = None,
+        allow_watcher: bool = False,
     ) -> Dict[str, Any]:
-        """Register and launch a bounded job with ID idempotency and resource mutex."""
+        """Register and launch a bounded job with ID idempotency, resource mutex, and watcher guard."""
         if not resource.strip():
             raise ValueError("resource must be non-empty")
         if not command:
             raise ValueError("command must be non-empty")
+
+        resolved_kind = job_kind or classify_job_kind(job_id, resource, command, title)
+        if resolved_kind == "watcher" and not allow_watcher:
+            return {
+                "action": "blocked_watcher_job",
+                "job_kind": resolved_kind,
+                "reason": (
+                    "Long-running watcher/polling jobs consume background slots without producing "
+                    "research signal. Rely on native job_finished events or pass allow_watcher=True explicitly."
+                ),
+            }
 
         with self.locked():
             existing = self.get(job_id)
@@ -183,6 +254,7 @@ class JobSupervisor:
             record: Dict[str, Any] = {
                 "job_id": job_id,
                 "resource": resource,
+                "job_kind": resolved_kind,
                 "title": title,
                 "exp_id": exp_id,
                 "command": command,
@@ -227,6 +299,7 @@ class JobSupervisor:
                     "event": "job_started",
                     "job_id": job_id,
                     "resource": resource,
+                    "job_kind": resolved_kind,
                     "exp_id": exp_id,
                 })
                 return {"action": "started", "job": record}
@@ -311,6 +384,7 @@ class JobSupervisor:
                 "event": "job_finished",
                 "job_id": job_id,
                 "resource": record.get("resource"),
+                "job_kind": record.get("job_kind", "compute"),
                 "exp_id": record.get("exp_id"),
                 "status": status,
                 "exit_code": exit_code,

@@ -166,18 +166,85 @@ class ExperimentLedger:
             stag_penalty = 0.05 * max(0, stagnation - bcfg.stagnation_limit + 1)
             ucb_score = round(base_val + explore_bonus + bcfg.novelty_prior - cost_pen * avg_hours - stag_penalty, 4)
 
+            stagnated = stagnation >= bcfg.stagnation_limit
+            hard_cut = bool(spec.get("hard_stagnation_cut", True))
+            budget_locked = bool(stagnated and hard_cut)
+
             stats[bname] = {
                 "description": bcfg.description,
                 "runs": n_runs,
                 "best_audit_score": best_audit,
                 "best_explore_score": best_explore,
                 "stagnation": stagnation,
-                "stagnated": stagnation >= bcfg.stagnation_limit,
+                "stagnation_limit": bcfg.stagnation_limit,
+                "stagnated": stagnated,
+                "budget_locked": budget_locked,
+                "budget_share_cap": 0.0 if budget_locked else 1.0,
                 "ucb_score": ucb_score,
                 "required_for_ensemble": bcfg.required_for_ensemble,
                 "is_ensemble": bcfg.is_ensemble,
             }
         return stats
+
+    def admit_proposal(self, proposal: Proposal, snapshot: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Enforce hard stagnation budget cut and pending-audit backpressure before launching a run."""
+        snap = snapshot if snapshot is not None else self.build_snapshot()
+        pending_audits = int(snap.get("pending_same_split_audits", 0))
+        max_pending = int(snap.get("max_pending_audits", 3))
+        backpressure = bool(snap.get("audit_backpressure", False))
+        branch_stats = snap.get("branch_stats", {})
+        b_info = branch_stats.get(proposal.branch, {})
+        budget_locked = bool(b_info.get("budget_locked", False))
+
+        # Recommend highest-UCB unlocked branch as fallback
+        unlocked = [
+            (bn, bs)
+            for bn, bs in branch_stats.items()
+            if not bs.get("budget_locked") and bn != proposal.branch
+        ]
+        unlocked.sort(key=lambda kv: -float(kv[1].get("ucb_score", 0.0)))
+        suggested_branch = unlocked[0][0] if unlocked else None
+
+        if backpressure and proposal.change_class != "audit_certification":
+            return {
+                "admitted": False,
+                "admission_status": "BLOCKED_AUDIT_BACKPRESSURE",
+                "reason": (
+                    f"{pending_audits} completed experiments are stuck in PENDING_SAME_SPLIT_AUDIT "
+                    f"(cap={max_pending}). Certify an existing candidate on the frozen Tier-2 audit "
+                    "split (`change_class='audit_certification'`) before opening new exploration."
+                ),
+                "pending_same_split_audits": pending_audits,
+                "max_pending_audits": max_pending,
+                "branch_budget_locked": budget_locked,
+                "suggested_branch": suggested_branch,
+            }
+
+        if budget_locked and proposal.change_class not in ("structural_pivot", "audit_certification"):
+            return {
+                "admitted": False,
+                "admission_status": "BLOCKED_STAGNATION_CUT",
+                "reason": (
+                    f"Branch '{proposal.branch}' hit hard stagnation cut "
+                    f"(stagnation={b_info.get('stagnation')}/{b_info.get('stagnation_limit')}, "
+                    "budget_share_cap=0.0). Pivot to an unlocked branch or submit a documented "
+                    "`change_class='structural_pivot'`."
+                ),
+                "pending_same_split_audits": pending_audits,
+                "max_pending_audits": max_pending,
+                "branch_budget_locked": True,
+                "suggested_branch": suggested_branch,
+            }
+
+        return {
+            "admitted": True,
+            "admission_status": "ADMITTED",
+            "reason": "Passed audit backpressure and hard stagnation budget checks.",
+            "pending_same_split_audits": pending_audits,
+            "max_pending_audits": max_pending,
+            "branch_budget_locked": budget_locked,
+            "suggested_branch": suggested_branch,
+        }
 
     def build_snapshot(self) -> Dict[str, Any]:
         """Compile authoritative `graph.json` and concise `<100` line `NEXT_RESEARCH_PACKET.md`."""
@@ -256,6 +323,14 @@ class ExperimentLedger:
         oracle_union = round(sum(task_best.values()) / len(task_best), 4) if task_best else None
         hard_unsolved = sorted(tid for tid, sc in task_best.items() if sc <= 0.0)
 
+        # Pending same-split audit backpressure (prevents indefinite uncertified exploration)
+        pending_same_split_audits = sum(
+            1 for n in nodes_out
+            if n["status"] == "COMPLETED" and n["gate"] == "PENDING_SAME_SPLIT_AUDIT"
+        )
+        max_pending_audits = int(spec.get("max_pending_audits", 3))
+        audit_backpressure = pending_same_split_audits >= max_pending_audits
+
         # Active proposals filtered strictly by unified `proposal_id` (fixes exp_id mismatch bug)
         completed_proposal_ids = {
             r.proposal_id for r in records if r.proposal_id and r.status == "COMPLETED"
@@ -267,18 +342,32 @@ class ExperimentLedger:
                 continue
             if prop.proposal_id in completed_proposal_ids or prop.proposal_id in completed_exp_ids:
                 continue
-            b_ucb = branch_stats.get(prop.branch, {}).get("ucb_score", 0.0)
-            stagnated = branch_stats.get(prop.branch, {}).get("stagnated", False)
+            b_info = branch_stats.get(prop.branch, {})
+            b_ucb = b_info.get("ucb_score", 0.0)
+            stagnated = b_info.get("stagnated", False)
+            budget_locked = b_info.get("budget_locked", False)
             evi_w = domain_evi.get(prop.target_domain, max(domain_evi.values(), default=0.25))
             roi = (prop.expected_gain / max(0.1, prop.estimated_hours)) * (0.5 + evi_w)
             priority = round(roi + 0.25 * b_ucb - (0.20 if stagnated else 0.0), 4)
+
+            if audit_backpressure and prop.change_class != "audit_certification":
+                admission_status = "BLOCKED_AUDIT_BACKPRESSURE"
+            elif budget_locked and prop.change_class not in ("structural_pivot", "audit_certification"):
+                admission_status = "BLOCKED_STAGNATION_CUT"
+            else:
+                admission_status = "ADMITTED"
+
             ranked_proposals.append({
                 **prop.to_dict(),
                 "branch_stagnated": stagnated,
+                "branch_budget_locked": budget_locked,
+                "admission_status": admission_status,
                 "domain_evi": evi_w,
                 "priority_score": priority,
             })
-        ranked_proposals.sort(key=lambda x: -x["priority_score"])
+        ranked_proposals.sort(
+            key=lambda x: (0 if x["admission_status"] == "ADMITTED" else 1, -x["priority_score"])
+        )
 
         # Formal submission milestone check
         formal_used = sum(1 for r in records if r.formal_submission_ref)
@@ -321,6 +410,9 @@ class ExperimentLedger:
             "formal_submissions_used": formal_used,
             "formal_submission_budget_total": formal_budget,
             "milestone_warning": milestone_warn,
+            "pending_same_split_audits": pending_same_split_audits,
+            "max_pending_audits": max_pending_audits,
+            "audit_backpressure": audit_backpressure,
             "domain_evi": domain_evi,
             "oracle_union_explore": oracle_union,
             "hard_unsolved_count": len(hard_unsolved),
@@ -356,6 +448,12 @@ class ExperimentLedger:
             ),
             f"- **Formal Submissions**: `{snap['formal_submissions_used']}/{snap.get('formal_submission_budget_total') or '?'}`"
             + (f" | **WARNING**: {snap['milestone_warning']}" if snap.get("milestone_warning") else ""),
+            (
+                f"- **Audit Backpressure**: `ACTIVE` (`{snap['pending_same_split_audits']}/{snap['max_pending_audits']}` "
+                "pending same-split audits — certify Tier-2 Audit before new exploration!)"
+                if snap.get("audit_backpressure")
+                else f"- **Pending Audits**: `{snap.get('pending_same_split_audits', 0)}/{snap.get('max_pending_audits', 3)}`"
+            ),
             f"- **Domain EVI**: `{snap['domain_evi']}` | **Explore Oracle Union**: `{snap['oracle_union_explore']}` (Unsolved: `{snap['hard_unsolved_count']}`)",
             "",
             "## Recent Experiments (Last 12)",
@@ -378,17 +476,18 @@ class ExperimentLedger:
 
         lines.extend(["", "## Branch UCB & Stagnation", ""])
         for bname, bs in sorted(snap["branch_stats"].items(), key=lambda kv: -kv[1]["ucb_score"])[:8]:
-            flag = "STAGNATED" if bs["stagnated"] else "ACTIVE"
+            flag = "STAGNATION_LOCKED" if bs.get("budget_locked") else ("STAGNATED" if bs["stagnated"] else "ACTIVE")
             lines.append(
-                f"- `{bname}` ({flag}): runs=`{bs['runs']}`, ucb=`{bs['ucb_score']:.4f}`, "
+                f"- `{bname}` ({flag}, cap=`{bs.get('budget_share_cap', 1.0):.1f}`): runs=`{bs['runs']}`, ucb=`{bs['ucb_score']:.4f}`, "
                 f"audit=`{bs['best_audit_score']}`, explore=`{bs['best_explore_score']}`, stag=`{bs['stagnation']}`"
             )
 
-        lines.extend(["", "## Next Proposals (Ranked by EVI + UCB)", ""])
+        lines.extend(["", "## Next Proposals (Ranked by Admission + EVI + UCB)", ""])
         if snap["ranked_proposals"]:
             for idx, p in enumerate(snap["ranked_proposals"][:5], 1):
+                adm = p.get("admission_status", "ADMITTED")
                 lines.append(
-                    f"{idx}. `{p['proposal_id']}` [{p['branch']} / {p['target_domain']}] "
+                    f"{idx}. `{p['proposal_id']}` [{adm}] [{p['branch']} / {p['target_domain']}] "
                     f"priority=`{p['priority_score']}` (~{p['estimated_hours']}h): {p['title']}"
                 )
         else:

@@ -6,6 +6,8 @@
   "formal_submission_budget_total": 5,
   "max_concurrent_gpu_slots": 2,
   "first_submit_after_audits": 2,
+  "max_pending_audits": 3,
+  "hard_stagnation_cut": true,
   "stale_in_flight_hours": 48,
   "domain_weights": {
     "domain_a": 1.0,

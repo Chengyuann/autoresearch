@@ -2,8 +2,10 @@
 
 Subcommands:
   init            Initialize `.autoresearch/` state from a project spec JSON
-  job start|list|status|prune|_run   Async detached job management with mutex & idempotency
+  job start|list|status|prune|_run   Async detached job management with mutex, idempotency & watcher guard
   snapshot        Compile `graph.json` and `<100` line `NEXT_RESEARCH_PACKET.md`
+  admit           Check hard stagnation cut and pending-audit backpressure before launching a run
+  bench           Run Field Benchmark v1 (6 KPIs + 2 anti-gaming traps) over a time window
   verify-submit   Run clean-Git, frozen-file SHA-256, and quota pre-flight checks
 """
 from __future__ import annotations
@@ -14,8 +16,10 @@ from pathlib import Path
 import sys
 from typing import List, Optional
 
+from .bench import render_benchmark_markdown, run_field_benchmark
 from .job_runner import JobSupervisor
 from .ledger import ExperimentLedger
+from .models import Proposal
 from .security import (
     check_submission_quota,
     require_clean_git_snapshot,
@@ -81,6 +85,38 @@ def _cmd_verify_submit(args: argparse.Namespace) -> int:
     return 0 if q.allowed else 3
 
 
+def _cmd_admit(args: argparse.Namespace) -> int:
+    ledger = ExperimentLedger(Path(args.root))
+    prop = Proposal(
+        proposal_id=args.proposal_id or f"admit-{args.branch}",
+        title=args.title,
+        branch=args.branch,
+        parent_exp_id=args.parent,
+        change_class=args.change_class,
+    )
+    res = ledger.admit_proposal(prop)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res["admitted"] else 4
+
+
+def _cmd_bench(args: argparse.Namespace) -> int:
+    usage_paths = [Path(p) for p in (args.usage_file or [])]
+    report = run_field_benchmark(
+        Path(args.root),
+        window_hours=args.window_hours,
+        usage_paths=usage_paths,
+        output_tokens_m=args.output_tokens_m,
+        chat_turns=args.chat_turns,
+        avg_message_chars=args.avg_msg_chars,
+        days_to_deadline=args.days_to_deadline,
+    )
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(render_benchmark_markdown(report))
+    return 0
+
+
 def _cmd_job(args: argparse.Namespace, trailing_cmd: List[str]) -> int:
     sup = JobSupervisor(Path(args.root))
     act = args.job_action
@@ -96,9 +132,11 @@ def _cmd_job(args: argparse.Namespace, trailing_cmd: List[str]) -> int:
             timeout_seconds=args.timeout,
             exp_id=args.exp_id,
             detached=not args.sync,
+            job_kind=args.job_kind,
+            allow_watcher=args.allow_watcher,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
-        return 0
+        return 5 if res.get("action") == "blocked_watcher_job" else 0
     if act == "status":
         rec = sup.get(args.id)
         print(json.dumps(rec, ensure_ascii=False, indent=2))
@@ -132,6 +170,24 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_snap.add_argument("--root", default=".")
     p_snap.add_argument("--json", action="store_true")
 
+    p_admit = sub.add_parser("admit", help="Check hard stagnation cut & audit backpressure before a run")
+    p_admit.add_argument("--root", default=".")
+    p_admit.add_argument("--branch", required=True)
+    p_admit.add_argument("--change-class", default="mechanism_adjustment")
+    p_admit.add_argument("--proposal-id", default="")
+    p_admit.add_argument("--title", default="candidate")
+    p_admit.add_argument("--parent", default=None)
+
+    p_bench = sub.add_parser("bench", help="Run Field Benchmark v1 (6 KPIs + 2 anti-gaming traps)")
+    p_bench.add_argument("--root", default=".")
+    p_bench.add_argument("--window-hours", type=float, default=12.0)
+    p_bench.add_argument("--usage-file", action="append", default=[])
+    p_bench.add_argument("--output-tokens-m", type=float, default=None)
+    p_bench.add_argument("--chat-turns", type=int, default=None)
+    p_bench.add_argument("--avg-msg-chars", type=float, default=None)
+    p_bench.add_argument("--days-to-deadline", type=float, default=None)
+    p_bench.add_argument("--json", action="store_true")
+
     p_ver = sub.add_parser("verify-submit", help="Pre-flight clean-Git, frozen-file & quota check")
     p_ver.add_argument("--root", default=".")
     p_ver.add_argument("--daily-used", type=int, default=0)
@@ -150,12 +206,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_job.add_argument("--timeout", type=int, default=7200)
     p_job.add_argument("--sync", action="store_true")
     p_job.add_argument("--keep-days", type=int, default=7)
+    p_job.add_argument("--job-kind", choices=("compute", "test", "watcher", "io"), default=None)
+    p_job.add_argument("--allow-watcher", action="store_true")
 
     args = parser.parse_args(head)
     if args.cmd == "init":
         return _cmd_init(args)
     if args.cmd == "snapshot":
         return _cmd_snapshot(args)
+    if args.cmd == "admit":
+        return _cmd_admit(args)
+    if args.cmd == "bench":
+        return _cmd_bench(args)
     if args.cmd == "verify-submit":
         return _cmd_verify_submit(args)
     if args.cmd == "job":
