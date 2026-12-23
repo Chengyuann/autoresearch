@@ -41,6 +41,104 @@ def compute_domain_evi(domain_scores: Dict[str, float]) -> Dict[str, float]:
     return out
 
 
+def evaluate_frontier_status(
+    records: Sequence[ExperimentRecord],
+    spec: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """Compare best formal public score against an external SOTA / open-frontier benchmark.
+
+    Prevents agents from micro-polishing a dominated local minimum (e.g., grinding 168k -> 167.9k
+    while a verified compliant public frontier already stands at 123,875).
+    """
+    ft = spec.get("frontier_target")
+    if not isinstance(ft, dict) or ft.get("score") is None:
+        return None
+    target = float(ft["score"])
+    direction = str(ft.get("direction", "max")).lower()
+    if direction not in ("min", "max"):
+        direction = "max"
+    max_rel_lag = float(ft.get("max_relative_lag", 0.05))
+    source = str(ft.get("source", "external_open_frontier"))
+
+    public_recs = [r for r in records if r.formal_public_score is not None]
+    if not public_recs:
+        return {
+            "target_score": target,
+            "direction": direction,
+            "source": source,
+            "max_relative_lag": max_rel_lag,
+            "best_public_score": None,
+            "best_public_exp_id": None,
+            "gap": None,
+            "relative_lag": None,
+            "beaten": False,
+            "frontier_lag_locked": False,
+        }
+
+    if direction == "min":
+        best = min(public_recs, key=lambda r: float(r.formal_public_score))
+        best_val = float(best.formal_public_score)
+        gap = round(best_val - target, 6)
+        beaten = best_val < target
+    else:
+        best = max(public_recs, key=lambda r: float(r.formal_public_score))
+        best_val = float(best.formal_public_score)
+        gap = round(target - best_val, 6)
+        beaten = best_val > target
+
+    denom = max(abs(target), 1e-9)
+    rel_lag = round(max(0.0, gap / denom), 4)
+    return {
+        "target_score": target,
+        "direction": direction,
+        "source": source,
+        "max_relative_lag": max_rel_lag,
+        "best_public_score": best_val,
+        "best_public_exp_id": best.exp_id,
+        "gap": gap,
+        "relative_lag": rel_lag,
+        "beaten": beaten,
+        "frontier_lag_locked": rel_lag > max_rel_lag,
+    }
+
+
+def check_candidate_against_frontier(
+    candidate_score: Optional[float],
+    spec: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Pre-flight guard blocking formal submissions on candidates far behind external SOTA."""
+    ft = spec.get("frontier_target")
+    if candidate_score is None or not isinstance(ft, dict) or ft.get("score") is None:
+        return {"allowed": True, "reason": "no_frontier_guard_applicable"}
+    target = float(ft["score"])
+    direction = str(ft.get("direction", "max")).lower()
+    max_rel_lag = float(ft.get("max_relative_lag", 0.05))
+    cand = float(candidate_score)
+    gap = (cand - target) if direction == "min" else (target - cand)
+    rel_lag = max(0.0, gap / max(abs(target), 1e-9))
+    if rel_lag > max_rel_lag:
+        return {
+            "allowed": False,
+            "reason": (
+                f"blocked_frontier_lag: candidate_score={cand} lags frontier_target={target} "
+                f"({direction}) by {rel_lag:.1%} > max_relative_lag={max_rel_lag:.1%}. "
+                "Rebase onto the verified frontier before spending formal submission quota."
+            ),
+            "target_score": target,
+            "direction": direction,
+            "gap": round(gap, 6),
+            "relative_lag": round(rel_lag, 4),
+        }
+    return {
+        "allowed": True,
+        "reason": "within_frontier_band",
+        "target_score": target,
+        "direction": direction,
+        "gap": round(gap, 6),
+        "relative_lag": round(rel_lag, 4),
+    }
+
+
 class ExperimentLedger:
     """Single-source-of-truth experiment DAG, UCB scheduler, and snapshot compiler."""
 
@@ -205,6 +303,30 @@ class ExperimentLedger:
         unlocked.sort(key=lambda kv: -float(kv[1].get("ucb_score", 0.0)))
         suggested_branch = unlocked[0][0] if unlocked else None
 
+        f_status = snap.get("frontier_status") or {}
+        if f_status.get("frontier_lag_locked") and proposal.change_class not in (
+            "frontier_rebase",
+            "structural_pivot",
+            "audit_certification",
+        ):
+            return {
+                "admitted": False,
+                "admission_status": "BLOCKED_FRONTIER_LAG",
+                "reason": (
+                    f"Best public score ({f_status.get('best_public_score')}) lags external frontier "
+                    f"{f_status.get('target_score')} ({f_status.get('direction')}) by "
+                    f"{float(f_status.get('relative_lag') or 0.0):.1%} > cap "
+                    f"{float(f_status.get('max_relative_lag') or 0.05):.1%}. "
+                    "Stop micro-polishing a dominated baseline and submit a `change_class='frontier_rebase'` "
+                    "or `'structural_pivot'` proposal anchored to the verified frontier."
+                ),
+                "pending_same_split_audits": pending_audits,
+                "max_pending_audits": max_pending,
+                "branch_budget_locked": budget_locked,
+                "frontier_lag_locked": True,
+                "suggested_branch": suggested_branch,
+            }
+
         if backpressure and proposal.change_class != "audit_certification":
             return {
                 "admitted": False,
@@ -331,6 +453,10 @@ class ExperimentLedger:
         max_pending_audits = int(spec.get("max_pending_audits", 3))
         audit_backpressure = pending_same_split_audits >= max_pending_audits
 
+        # External SOTA / open-frontier lag guard
+        frontier_status = evaluate_frontier_status(records, spec)
+        frontier_lag_locked = bool(frontier_status and frontier_status.get("frontier_lag_locked"))
+
         # Active proposals filtered strictly by unified `proposal_id` (fixes exp_id mismatch bug)
         completed_proposal_ids = {
             r.proposal_id for r in records if r.proposal_id and r.status == "COMPLETED"
@@ -350,7 +476,9 @@ class ExperimentLedger:
             roi = (prop.expected_gain / max(0.1, prop.estimated_hours)) * (0.5 + evi_w)
             priority = round(roi + 0.25 * b_ucb - (0.20 if stagnated else 0.0), 4)
 
-            if audit_backpressure and prop.change_class != "audit_certification":
+            if frontier_lag_locked and prop.change_class not in ("frontier_rebase", "structural_pivot", "audit_certification"):
+                admission_status = "BLOCKED_FRONTIER_LAG"
+            elif audit_backpressure and prop.change_class != "audit_certification":
                 admission_status = "BLOCKED_AUDIT_BACKPRESSURE"
             elif budget_locked and prop.change_class not in ("structural_pivot", "audit_certification"):
                 admission_status = "BLOCKED_STAGNATION_CUT"
@@ -410,6 +538,7 @@ class ExperimentLedger:
             "formal_submissions_used": formal_used,
             "formal_submission_budget_total": formal_budget,
             "milestone_warning": milestone_warn,
+            "frontier_status": frontier_status,
             "pending_same_split_audits": pending_same_split_audits,
             "max_pending_audits": max_pending_audits,
             "audit_backpressure": audit_backpressure,
@@ -448,6 +577,23 @@ class ExperimentLedger:
             ),
             f"- **Formal Submissions**: `{snap['formal_submissions_used']}/{snap.get('formal_submission_budget_total') or '?'}`"
             + (f" | **WARNING**: {snap['milestone_warning']}" if snap.get("milestone_warning") else ""),
+            *(
+                [
+                    (
+                        f"- **External Frontier Target**: `{snap['frontier_status']['target_score']}` "
+                        f"({snap['frontier_status']['direction']}, `{snap['frontier_status']['source']}`) | "
+                        f"Own Best Public: `{snap['frontier_status']['best_public_score']}` | "
+                        f"Gap: `{snap['frontier_status']['gap']}` (`{float(snap['frontier_status']['relative_lag'] or 0.0):.1%}` lag)"
+                        + (
+                            " | **FRONTIER_LAG_LOCKED**: Rebase onto verified frontier before micro-polishing!"
+                            if snap["frontier_status"].get("frontier_lag_locked")
+                            else (" | **BEATEN**" if snap["frontier_status"].get("beaten") else "")
+                        )
+                    )
+                ]
+                if snap.get("frontier_status")
+                else []
+            ),
             (
                 f"- **Audit Backpressure**: `ACTIVE` (`{snap['pending_same_split_audits']}/{snap['max_pending_audits']}` "
                 "pending same-split audits — certify Tier-2 Audit before new exploration!)"

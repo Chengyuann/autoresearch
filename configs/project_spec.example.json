@@ -9,6 +9,12 @@
   "max_pending_audits": 3,
   "hard_stagnation_cut": true,
   "stale_in_flight_hours": 48,
+  "frontier_target": {
+    "score": 0.80,
+    "direction": "max",
+    "source": "verified_public_frontier",
+    "max_relative_lag": 0.05
+  },
   "domain_weights": {
     "domain_a": 1.0,
     "domain_b": 1.0,

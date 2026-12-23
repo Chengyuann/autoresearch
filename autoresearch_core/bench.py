@@ -402,6 +402,23 @@ def run_field_benchmark(
         })
         final_score = round(capped, 1)
 
+    # Trap C: Micro-polishing a dominated local minimum far behind verified external SOTA frontier
+    f_status = snap.get("frontier_status") or {}
+    if f_status.get("frontier_lag_locked") and n_win_exp >= 2:
+        capped_c = min(final_score, 50.0)
+        traps_triggered.append({
+            "trap": "TRAP_C_FRONTIER_LAG_LOCAL_POLISH",
+            "cap": 50.0,
+            "detail": (
+                f"Score capped at 50.0: ran {n_win_exp} window experiments while best public score "
+                f"({f_status.get('best_public_score')}) lags external frontier "
+                f"{f_status.get('target_score')} ({f_status.get('direction')}) by "
+                f"{float(f_status.get('relative_lag') or 0.0):.1%} > cap "
+                f"{float(f_status.get('max_relative_lag') or 0.05):.1%}."
+            ),
+        })
+        final_score = round(capped_c, 1)
+
     return {
         "schema": "autoresearch-field-benchmark-v1",
         "project": snap.get("project", root.name),
@@ -411,6 +428,7 @@ def run_field_benchmark(
         "raw_normalized_score": normalized_score,
         "measured_dimensions": measured_dims,
         "unmeasured_optional_dimensions": unmeasured_dims,
+        "frontier_status": f_status or None,
         "traps_triggered": traps_triggered,
         "kpis": {
             "K1_MSR": {

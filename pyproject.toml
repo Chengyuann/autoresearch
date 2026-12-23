@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "autoresearch-vnext"
-version = "0.2.0"
+version = "0.3.0"
 description = "Unified AutoResearch & Anti-Overfitting RSI Framework fusing async job orchestration, strict same-tier blind evaluation, differential replay, and Git-backed single-source-of-truth experiment tracking."
 readme = "README.md"
 requires-python = ">=3.9"

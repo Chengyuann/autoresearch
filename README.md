@@ -28,12 +28,12 @@
    - **真正的 AST 文档字符串剥离**：通过抽象语法树节点定位并剔除真实 docstring 与注释后再做复杂度与窄规则审查。
 3. **带强制活体抽检的反事实差分快筛（`autoresearch_core/diff_replay.py`）**  
    Stage-0 在 CPU 上校验父算法自证一致与候选逐步骤不变性；只要域内源码哈希变化，即便 Stage-0 判定零差异，也会强制抽取活体 Canary 同时核对**最终得分**与**行为轨迹摘要**，任一漂移立即作废整域继承并回退全量运行。
-4. **单一事实源、硬停滞预算切断与待审背压限流（`autoresearch_core/ledger.py`）**  
-   以追加式 `events.jsonl` 作为唯一权威状态，接入 UCB + 成本惩罚 + 停滞硬切断（`STAGNATION_LOCKED`，连续零收益达到上限自动把该分支预算上限归零，除非切换分支或提交 `structural_pivot`）、待审背压限流（`PENDING_SAME_SPLIT_AUDIT` 积压达阈值时阻止开启新探索并强制先认证冻结 Tier-2 `audit`）、统一 `proposal_id`、自动过期超时在跑任务、以及“已过多次盲审却零正式提交”里程碑提醒；单向自动编译不到 100 行的 `NEXT_RESEARCH_PACKET.md`。
-5. **轻量安全与版本守卫（`autoresearch_core/security.py`）**  
-   提供冻结文件 SHA-256 核验、敏感字段与私钥扫描、每次运行独立随机盐匿名化、Git 工作区干净与提交哈希校验、以及每日/总量/GPU 并发配额预检。
+4. **单一事实源、外部前沿锚定（SOTA Anchor）、硬停滞切断与待审背压（`autoresearch_core/ledger.py`）**  
+   以追加式 `events.jsonl` 作为唯一权威状态，接入 UCB + 成本惩罚 + 停滞硬切断（`STAGNATION_LOCKED`）、待审背压限流（`BLOCKED_AUDIT_BACKPRESSURE`）与**外部前沿防局部最优锁（`frontier_target` + `BLOCKED_FRONTIER_LAG`）**——当项目当前公榜分数落后已核验的外部开源前沿超过设定阈值（默认 `5%`）时，直接阻断在劣势局部最优上继续微调或消耗正式提交配额，强制要求先基于合规前沿重设基线（`change_class='frontier_rebase'`）或做结构性换向（`structural_pivot`）；单向自动编译不到 100 行的 `NEXT_RESEARCH_PACKET.md`。
+5. **轻量安全、版本与多通道并行守卫（`autoresearch_core/security.py`）**  
+   提供冻结文件 SHA-256 核验、敏感字段与私钥扫描、每次运行独立随机盐匿名化、Git 工作区干净与提交哈希校验、每日/总量/GPU 并发配额与 `--candidate-score` 前沿落后预检；推荐使用按资源正交切分的 4 通道并行拓扑（GPU 训练 / 数据与权重上传 / 异步提交与只读退避轮询 / 主线程建模与融合），彻底避免多代理串行审批导致效率下滑。
 6. **内置 Field Benchmark v1 实战自测基准（`autoresearch_core/bench.py`）**  
-   通过 `autoresearch bench --window-hours 12` 自动从 Git 历史、`events.jsonl`、`job_events.jsonl` 与可选 Token/群聊日志计算 **6 大硬指标（有效建模代码占比 MSR、认证产出转化率 CYR、算力有效训练比 ECR、单位提分 Token 成本 TPC、真自进化复用与停滞逃逸 RSI、协作通信摩擦 CFI）** 与 **2 条反刷分惩罚项（反无涨分代码/单测膨胀、反零正式提交或长期无认证冠军封顶）**，可直接用于横向测评不同模型与多代理协作策略的真实科研效率。
+   通过 `autoresearch bench --window-hours 12` 自动从 Git 历史、`events.jsonl`、`job_events.jsonl` 与可选 Token/群聊日志计算 **6 大硬指标（有效建模代码占比 MSR、认证产出转化率 CYR、算力有效训练比 ECR、单位提分 Token 成本 TPC、真自进化复用与停滞逃逸 RSI、协作通信摩擦 CFI）** 与 **3 条反刷分惩罚项（Trap A 反无涨分代码/单测膨胀、Trap B 反零正式提交或无认证冠军封顶、Trap C 反落后外部 SOTA 仍死抠局部最优封顶 50 分）**，可直接用于横向测评不同模型与多代理协作策略的真实科研效率。
 
 ---
 
@@ -92,8 +92,8 @@ python3 -m autoresearch_core.cli admit --root /path/to/your_project --branch b2_
 # 6. 运行过去 12 小时的 Field Benchmark v1 实战效率与 RSI 体检
 python3 -m autoresearch_core.cli bench --root /path/to/your_project --window-hours 12
 
-# 7. 正式提交前执行 Git 干净度、冻结文件哈希与配额预检
-python3 -m autoresearch_core.cli verify-submit --root /path/to/your_project --daily-used 1 --total-used 1
+# 7. 正式提交前执行 Git 干净度、冻结文件哈希、配额与外部前沿差距预检
+python3 -m autoresearch_core.cli verify-submit --root /path/to/your_project --daily-used 1 --total-used 1 --candidate-score 0.785
 
 # 8. 运行全套单元测试与回归测试
 python3 -m pytest -v

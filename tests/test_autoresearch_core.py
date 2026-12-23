@@ -752,3 +752,86 @@ def test_field_benchmark_scores_healthy_vs_bloated_and_triggers_anti_gaming_trap
     assert parsed["schema"] == "autoresearch-field-benchmark-v1"
     assert parsed["score"] >= 80.0
 
+
+def test_frontier_lag_guard_blocks_local_minimum_polishing_and_triggers_trap_c(tmp_path: Path):
+    """Catch the Santa-style failure mode: polishing 168k -> 167.9k while public SOTA is 123,875."""
+    now = datetime.now(timezone.utc)
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=tmp_path, check=True)
+    (tmp_path / ".gitignore").write_text(".autoresearch/\n", encoding="utf-8")
+    (tmp_path / "solver.py").write_text("def solve(): return 167951\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-m", "init solver"], cwd=tmp_path, check=True, stdout=subprocess.DEVNULL)
+
+    ledger = ExperimentLedger(tmp_path)
+    ledger.ensure_initialized(spec={
+        "project_name": "min-cost-opt",
+        "formal_submission_budget_total": 200,
+        "daily_submission_cap": 5,
+        "frontier_target": {
+            "score": 123875.0,
+            "direction": "min",
+            "source": "public_open_frontier",
+            "max_relative_lag": 0.05,
+        },
+        "branches": {"b2_factor": {"description": "Factor hub", "stagnation_limit": 3}},
+    })
+    for idx, (aud, lb) in enumerate([(0.9582, 168087.0), (0.9583, 167951.0)], 1):
+        ledger.append_record(
+            ExperimentRecord(
+                exp_id=f"gf_{idx}",
+                created_at_utc=(now - timedelta(hours=3 - idx)).isoformat(),
+                branch="b2_factor",
+                parent_exp_id=None if idx == 1 else "gf_1",
+                formal_submission_ref=f"sub-{idx}",
+                formal_public_score=lb,
+                splits={
+                    SplitTier.EXPLORE.value: SplitResult(tier="explore", complete=True, mean_score=aud - 0.0001).to_dict(),
+                    SplitTier.AUDIT.value: SplitResult(tier="audit", complete=True, mean_score=aud).to_dict(),
+                },
+            )
+        )
+
+    snap = ledger.build_snapshot()
+    fs = snap["frontier_status"]
+    assert fs["frontier_lag_locked"] is True
+    assert fs["beaten"] is False
+    assert fs["relative_lag"] > 0.35
+    assert "FRONTIER_LAG_LOCKED" in ledger.packet_path.read_text(encoding="utf-8")
+
+    # Routine tuning proposal on dominated 168k baseline MUST be blocked
+    rej = ledger.admit_proposal(
+        Proposal(proposal_id="p_micro", title="Shave 100 steps off 168k", branch="b2_factor", parent_exp_id="gf_2", change_class="mechanism_adjustment"),
+        snapshot=snap,
+    )
+    assert rej["admitted"] is False
+    assert rej["admission_status"] == "BLOCKED_FRONTIER_LAG"
+
+    # Rebase onto verified external frontier MUST be admitted
+    ok_rebase = ledger.admit_proposal(
+        Proposal(proposal_id="p_rebase", title="Rebase onto verified 123875 open frontier", branch="b2_factor", parent_exp_id="gf_2", change_class="frontier_rebase"),
+        snapshot=snap,
+    )
+    assert ok_rebase["admitted"] is True
+
+    # CLI verify-submit rejects 167951 (exit code 6) and admits 123700 (exit code 0)
+    rc_bad = subprocess.run(
+        [sys.executable, "-m", "autoresearch_core.cli", "verify-submit", "--root", str(tmp_path), "--candidate-score", "167951"],
+        capture_output=True, text=True,
+    )
+    assert rc_bad.returncode == 6
+    assert "blocked_frontier_lag" in rc_bad.stdout
+
+    rc_good = subprocess.run(
+        [sys.executable, "-m", "autoresearch_core.cli", "verify-submit", "--root", str(tmp_path), "--candidate-score", "123700"],
+        capture_output=True, text=True,
+    )
+    assert rc_good.returncode == 0
+
+    # Field Benchmark Trap C caps score at <= 50.0 despite clean code & formal submits
+    rep = run_field_benchmark(tmp_path, window_hours=12.0, now_utc=now)
+    assert any(t["trap"] == "TRAP_C_FRONTIER_LAG_LOCAL_POLISH" for t in rep["traps_triggered"])
+    assert rep["score"] <= 50.0
+
+

@@ -18,7 +18,7 @@ from typing import List, Optional
 
 from .bench import render_benchmark_markdown, run_field_benchmark
 from .job_runner import JobSupervisor
-from .ledger import ExperimentLedger
+from .ledger import ExperimentLedger, check_candidate_against_frontier
 from .models import Proposal
 from .security import (
     check_submission_quota,
@@ -73,15 +73,20 @@ def _cmd_verify_submit(args: argparse.Namespace) -> int:
         free_gpu_seconds=args.free_gpu_seconds,
         min_gpu_seconds_required=args.min_gpu_seconds,
     )
+    f_guard = check_candidate_against_frontier(args.candidate_score, spec)
+    allowed = q.allowed and bool(f_guard["allowed"])
     out = {
-        "ok": q.allowed,
+        "ok": allowed,
         "git_commit": git_snap.commit_sha,
         "git_branch": git_snap.branch,
         "frozen_files_checked": len(frozen),
         "quota_reason": q.reason,
+        "frontier_guard": f_guard,
         "fallback_mode": q.fallback_mode,
     }
     print(json.dumps(out, ensure_ascii=False, indent=2))
+    if not f_guard["allowed"]:
+        return 6
     return 0 if q.allowed else 3
 
 
@@ -195,6 +200,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_ver.add_argument("--active-gpu-slots", type=int, default=0)
     p_ver.add_argument("--free-gpu-seconds", type=float, default=None)
     p_ver.add_argument("--min-gpu-seconds", type=float, default=0.0)
+    p_ver.add_argument("--candidate-score", type=float, default=None, help="Optional local verified score checked against frontier_target")
 
     p_job = sub.add_parser("job", help="Manage detached background jobs")
     p_job.add_argument("job_action", choices=("start", "status", "list", "prune", "_run"))
