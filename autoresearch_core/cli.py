@@ -173,6 +173,18 @@ def _cmd_rsi(args: argparse.Namespace, trailing_cmd: List[str]) -> int:
         return 2
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     daemon = EventDrivenRSIDaemon(root, cfg)
+    if act == "set-sota":
+        if args.score is None:
+            print(json.dumps({"ok": False, "error": "missing --score"}, indent=2))
+            return 2
+        st = daemon.archive.set_open_source_sota(
+            float(args.score),
+            label=args.label or "open_source_sota",
+            source_url=args.source_url or "",
+            mutation_variants=args.mutation_variants,
+        )
+        print(json.dumps({"ok": True, "sota_dual_track": st}, ensure_ascii=False, indent=2))
+        return 0
     if act == "enqueue":
         if not trailing_cmd:
             print(json.dumps({"ok": False, "error": "missing command after --"}, indent=2))
@@ -184,9 +196,10 @@ def _cmd_rsi(args: argparse.Namespace, trailing_cmd: List[str]) -> int:
             hypothesis=args.hypothesis,
             command=trailing_cmd,
             timeout_seconds=args.timeout,
+            track=args.track,
         )
         qlen = daemon.enqueue_proposal(prop)
-        print(json.dumps({"ok": True, "queued": qlen, "proposal_id": prop.proposal_id}, ensure_ascii=False, indent=2))
+        print(json.dumps({"ok": True, "queued": qlen, "proposal_id": prop.proposal_id, "track": prop.track}, ensure_ascii=False, indent=2))
         return 0
     if act == "step":
         res = daemon.run_one_wave()
@@ -258,7 +271,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_job.add_argument("--allow-watcher", action="store_true")
 
     p_rsi = sub.add_parser("rsi", help="Event-driven RSI daemon & evolutionary archive")
-    p_rsi.add_argument("rsi_action", choices=("run", "step", "enqueue", "status"))
+    p_rsi.add_argument("rsi_action", choices=("run", "step", "enqueue", "set-sota", "status"))
     p_rsi.add_argument("--root", default=".")
     p_rsi.add_argument("--config", default=None)
     p_rsi.add_argument("--max-waves", type=int, default=None)
@@ -267,6 +280,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_rsi.add_argument("--proposal-id", default="")
     p_rsi.add_argument("--hypothesis", default="")
     p_rsi.add_argument("--timeout", type=int, default=1800)
+    p_rsi.add_argument("--track", choices=("native", "sota_fork"), default="native")
+    p_rsi.add_argument("--score", type=float, default=None)
+    p_rsi.add_argument("--label", default="open_source_sota")
+    p_rsi.add_argument("--source-url", default="")
+    p_rsi.add_argument("--mutation-variants", type=int, default=3)
 
     args = parser.parse_args(head)
     if args.cmd == "init":

@@ -9,6 +9,7 @@ Zero external dependencies. Drop-in reusable across any ML / algorithmic competi
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import json
@@ -16,6 +17,7 @@ import math
 import os
 from pathlib import Path
 import subprocess
+import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -67,6 +69,7 @@ class LineageSpec:
     timeout_seconds: int = 1800
     priority_bonus: float = 0.0
     env: Dict[str, str] = field(default_factory=dict)
+    track: str = "native"  # native | sota_fork
 
 
 @dataclass
@@ -74,6 +77,7 @@ class LineageState:
     lineage_id: str
     family: str
     description: str = ""
+    track: str = "native"  # native | sota_fork
     pulls: int = 0
     wins: int = 0
     total_gain: float = 0.0
@@ -97,6 +101,7 @@ class ScientistProposal:
     timeout_seconds: int = 1800
     created_at_utc: str = field(default_factory=_utc_now)
     env: Dict[str, str] = field(default_factory=dict)
+    track: str = "native"  # native | sota_fork
 
 
 class EvolutionaryArchive:
@@ -129,6 +134,11 @@ class EvolutionaryArchive:
         self.best_score: Optional[float] = initial_best_score
         self.best_wave_id: Optional[str] = None
         self.best_artifact: Optional[str] = None
+        self.open_source_sota: Optional[Dict[str, Any]] = None
+        self.track_stats: Dict[str, Dict[str, Any]] = {
+            "native": {"waves": 0, "wins": 0, "best_score": None},
+            "sota_fork": {"waves": 0, "wins": 0, "best_score": None},
+        }
         self.lineages: Dict[str, LineageState] = {}
         self._load_if_exists()
 
@@ -147,8 +157,81 @@ class EvolutionaryArchive:
         self.best_score = data.get("best_score", self.best_score)
         self.best_wave_id = data.get("best_wave_id")
         self.best_artifact = data.get("best_artifact")
+        if isinstance(data.get("open_source_sota"), dict):
+            self.open_source_sota = dict(data["open_source_sota"])
+        if isinstance(data.get("track_stats"), dict):
+            for tk in ("native", "sota_fork"):
+                if isinstance(data["track_stats"].get(tk), dict):
+                    self.track_stats[tk].update(data["track_stats"][tk])
         for lid, raw in (data.get("lineages") or {}).items():
-            self.lineages[lid] = LineageState(**raw)
+            clean = dict(raw)
+            clean.setdefault("track", "native")
+            self.lineages[lid] = LineageState(**clean)
+
+    def set_open_source_sota(
+        self,
+        score: float,
+        *,
+        label: str = "open_source_sota",
+        source_url: str = "",
+        min_gap: float = 1e-6,
+        mutation_variants: int = 3,
+    ) -> Dict[str, Any]:
+        self.open_source_sota = {
+            "score": float(score),
+            "label": str(label),
+            "source_url": str(source_url),
+            "min_gap": float(min_gap),
+            "mutation_variants": max(2, int(mutation_variants)),
+            "updated_at_utc": _utc_now(),
+        }
+        self.save()
+        return self.sota_dual_track_status()
+
+    def sota_dual_track_status(self) -> Dict[str, Any]:
+        """Evaluate whether open-source SOTA beats our current best -> triggers Dual-Track Fork (Track S || Track N)."""
+        if not self.open_source_sota or self.open_source_sota.get("score") is None:
+            return {
+                "configured": False,
+                "dual_track_active": False,
+                "mode": "NATIVE_ONLY",
+                "sota_score": None,
+                "our_best": self.best_score,
+                "gap": 0.0,
+                "mutation_variants": 0,
+                "sota_waves": self.track_stats["sota_fork"]["waves"],
+                "native_waves": self.track_stats["native"]["waves"],
+                "sota_best": self.track_stats["sota_fork"]["best_score"],
+                "native_best": self.track_stats["native"]["best_score"],
+            }
+        sota_score = float(self.open_source_sota["score"])
+        min_gap = float(self.open_source_sota.get("min_gap", 1e-6))
+        m_vars = max(2, int(self.open_source_sota.get("mutation_variants", 3)))
+        if self.best_score is None:
+            behind = True
+            gap = 0.0
+        else:
+            gap = _improvement_delta(sota_score, self.best_score, self.direction)
+            behind = gap > min_gap
+        return {
+            "configured": True,
+            "dual_track_active": behind,
+            "mode": "DUAL_TRACK_SOTA_FORK" if behind else "LEADING_SOTA",
+            "sota_score": sota_score,
+            "sota_label": self.open_source_sota.get("label", "open_source_sota"),
+            "source_url": self.open_source_sota.get("source_url", ""),
+            "our_best": self.best_score,
+            "gap": round(gap, 6),
+            "mutation_variants": m_vars,
+            "sota_waves": self.track_stats["sota_fork"]["waves"],
+            "native_waves": self.track_stats["native"]["waves"],
+            "sota_best": self.track_stats["sota_fork"]["best_score"],
+            "native_best": self.track_stats["native"]["best_score"],
+            "recommended_action": (
+                f"Fork Track S immediately (S0 repro + {m_vars} parallel mutations S1..S{m_vars}) while keeping Track N running in parallel, then synthesize S⊕N."
+                if behind else "We lead or match open-source SOTA; continue full-saturation multi-lineage RSI."
+            ),
+        }
 
     def register_lineages(self, specs: List[LineageSpec]) -> None:
         for sp in specs:
@@ -157,9 +240,11 @@ class EvolutionaryArchive:
                     lineage_id=sp.lineage_id,
                     family=sp.family,
                     description=sp.description,
+                    track=sp.track,
                 )
             else:
                 self.lineages[sp.lineage_id].family = sp.family
+                self.lineages[sp.lineage_id].track = sp.track
                 if sp.description:
                     self.lineages[sp.lineage_id].description = sp.description
 
@@ -185,19 +270,31 @@ class EvolutionaryArchive:
         fail_penalty = 0.35 * st.consecutive_failures
         return win_rate + gain_bonus + explore + priority_bonus - fail_penalty
 
-    def select_next_lineage(self, specs: List[LineageSpec]) -> Tuple[LineageSpec, bool]:
+    def select_next_lineage(
+        self,
+        specs: List[LineageSpec],
+        *,
+        exclude_ids: Optional[set] = None,
+        prefer_track: Optional[str] = None,
+    ) -> Tuple[LineageSpec, bool]:
         """Select highest-UCB eligible lineage. Returns (spec, all_were_in_cooldown).
 
-        Anti-self-lock guarantee: if EVERY lineage is in cooldown, never stall at 0% compute;
-        signal `all_were_in_cooldown=True` (so the Scientist gets a pivot wakeup) AND immediately
-        re-open the least-recently-failed / highest-EVI lineage with a fresh mutated seed.
+        Supports Dual-Track SOTA Fork (`prefer_track="sota_fork"` or `"native"`) and
+        concurrent wave selection (`exclude_ids`) so multiple slots run orthogonal experiments
+        simultaneously without colliding.
         """
         if not specs:
             raise ValueError("No lineages configured")
         self.register_lineages(specs)
+        excl = exclude_ids or set()
+        pool = [sp for sp in specs if sp.lineage_id not in excl] or list(specs)
+        if prefer_track:
+            track_pool = [sp for sp in pool if sp.track == prefer_track]
+            if track_pool:
+                pool = track_pool
         next_wave_idx = self.total_waves + 1
         eligible: List[Tuple[float, LineageSpec]] = []
-        for sp in specs:
+        for sp in pool:
             st = self.lineages[sp.lineage_id]
             if st.cooldown_until_wave > next_wave_idx:
                 st.status = "ERROR_COOLDOWN" if st.consecutive_failures > 0 else "COOLDOWN"
@@ -211,7 +308,7 @@ class EvolutionaryArchive:
 
         # All lineages in cooldown -> anti-self-lock fallback: pick highest UCB & lift cooldown
         ranked = sorted(
-            specs,
+            pool,
             key=lambda sp: (
                 self.lineages[sp.lineage_id].consecutive_failures,
                 -self.ucb_score(self.lineages[sp.lineage_id], sp.priority_bonus),
@@ -240,9 +337,13 @@ class EvolutionaryArchive:
         error: Optional[str] = None,
         notes: str = "",
         source: str = "ucb_lineage",
+        track: str = "native",
     ) -> Dict[str, Any]:
         self.total_waves += 1
-        st = self.lineages.setdefault(lineage_id, LineageState(lineage_id=lineage_id, family=family))
+        tk = "sota_fork" if track == "sota_fork" else "native"
+        self.track_stats[tk]["waves"] += 1
+        st = self.lineages.setdefault(lineage_id, LineageState(lineage_id=lineage_id, family=family, track=tk))
+        st.track = tk
         st.pulls += 1
         st.last_wave_id = wave_id
         st.last_seed = seed
@@ -263,10 +364,15 @@ class EvolutionaryArchive:
             st.last_score = float(candidate_score)
             if st.best_score is None or _is_better(float(candidate_score), st.best_score, self.direction):
                 st.best_score = float(candidate_score)
+            if self.track_stats[tk]["best_score"] is None or _is_better(
+                float(candidate_score), self.track_stats[tk]["best_score"], self.direction
+            ):
+                self.track_stats[tk]["best_score"] = float(candidate_score)
             if _is_better(float(candidate_score), self.best_score, self.direction):
                 gain = _improvement_delta(float(candidate_score), self.best_score, self.direction)
                 kept = True
                 self.total_kept += 1
+                self.track_stats[tk]["wins"] += 1
                 self.best_score = float(candidate_score)
                 self.best_wave_id = wave_id
                 if artifact_path:
@@ -287,6 +393,7 @@ class EvolutionaryArchive:
             "wave_id": wave_id,
             "lineage_id": lineage_id,
             "family": family,
+            "track": tk,
             "source": source,
             "at_utc": _utc_now(),
             "elapsed_s": round(elapsed_s, 2),
@@ -324,6 +431,9 @@ class EvolutionaryArchive:
             "best_score": self.best_score,
             "best_wave_id": self.best_wave_id,
             "best_artifact": self.best_artifact,
+            "open_source_sota": self.open_source_sota,
+            "track_stats": self.track_stats,
+            "sota_dual_track": self.sota_dual_track_status(),
             "lineages": {lid: asdict(st) for lid, st in sorted(self.lineages.items())},
         }
 
@@ -349,6 +459,8 @@ class EventDrivenRSIDaemon:
         self.status_path = self.state_dir / "rsi_daemon_status.json"
         self.signal_path = self.state_dir / "NEXT_SCIENTIST_SIGNAL.json"
         self.on_scientist_signal = on_scientist_signal
+        self._lock = threading.Lock()
+        self._wave_seq = 0
 
         self.archive = EvolutionaryArchive(
             self.state_dir,
@@ -359,6 +471,15 @@ class EventDrivenRSIDaemon:
             cooldown_waves=int(config.get("cooldown_waves", 3)),
             initial_best_score=config.get("initial_best_score"),
         )
+        sota_cfg = config.get("open_source_sota")
+        if isinstance(sota_cfg, dict) and sota_cfg.get("score") is not None:
+            self.archive.set_open_source_sota(
+                float(sota_cfg["score"]),
+                label=str(sota_cfg.get("label", "open_source_sota")),
+                source_url=str(sota_cfg.get("source_url", "")),
+                min_gap=float(sota_cfg.get("min_gap", 1e-6)),
+                mutation_variants=int(sota_cfg.get("mutation_variants", 3)),
+            )
         self.lineages = [
             LineageSpec(
                 lineage_id=item["lineage_id"],
@@ -368,14 +489,31 @@ class EventDrivenRSIDaemon:
                 timeout_seconds=int(item.get("timeout_seconds", 1800)),
                 priority_bonus=float(item.get("priority_bonus", 0.0)),
                 env=dict(item.get("env") or {}),
+                track=str(item.get("track", "native")),
             )
             for item in (config.get("lineages") or [])
         ]
+        for item in (config.get("sota_fork_lineages") or []):
+            self.lineages.append(
+                LineageSpec(
+                    lineage_id=item["lineage_id"],
+                    family=item.get("family", "sota_fork"),
+                    command=list(item["command"]),
+                    description=item.get("description", ""),
+                    timeout_seconds=int(item.get("timeout_seconds", 1800)),
+                    priority_bonus=float(item.get("priority_bonus", 0.25)),
+                    env=dict(item.get("env") or {}),
+                    track="sota_fork",
+                )
+            )
         self.archive.register_lineages(self.lineages)
         self.archive.save()
+        self.max_parallel_waves = max(1, int(config.get("max_parallel_waves", 1)))
         self.signal_cooldown_seconds = int(config.get("signal_cooldown_seconds", 900))
         self._last_signal_ts = 0.0
+        self._last_sota_signal_score: Optional[float] = None
         self.total_signals_sent = 0
+        self._active_waves: Dict[str, Dict[str, Any]] = {}
 
     def enqueue_proposal(self, prop: ScientistProposal) -> int:
         queue = self._read_queue()
@@ -409,6 +547,7 @@ class EventDrivenRSIDaemon:
             timeout_seconds=int(first.get("timeout_seconds", 1800)),
             created_at_utc=str(first.get("created_at_utc") or _utc_now()),
             env=dict(first.get("env") or {}),
+            track=str(first.get("track") or "native"),
         )
 
     def _sync_external_frontier_if_configured(self) -> None:
@@ -501,76 +640,120 @@ class EventDrivenRSIDaemon:
             "total_full_cv": snap["total_full_cv"],
             "total_kept": snap["total_kept"],
             "kept_rate_pct": snap["kept_rate_pct"],
+            "max_parallel_waves": self.max_parallel_waves,
+            "active_waves": list(self._active_waves.values()),
+            "sota_dual_track": snap["sota_dual_track"],
+            "track_stats": snap["track_stats"],
             "lineages": snap["lineages"],
         }
         _atomic_write_json(self.status_path, payload)
 
-    def run_one_wave(self) -> Dict[str, Any]:
+    def _maybe_signal_sota_fork(self) -> Dict[str, Any]:
+        sota_st = self.archive.sota_dual_track_status()
+        if sota_st.get("dual_track_active"):
+            s_score = sota_st.get("sota_score")
+            has_sota_lineages = any(sp.track == "sota_fork" for sp in self.lineages)
+            if self._last_sota_signal_score != s_score and (not has_sota_lineages or sota_st.get("sota_waves", 0) == 0):
+                self._last_sota_signal_score = s_score
+                self._emit_scientist_signal("SOTA_FORK_REQUIRED", sota_st, force=True)
+        return sota_st
+
+    def run_one_wave(
+        self,
+        *,
+        slot_index: int = 0,
+        exclude_lineage_ids: Optional[set] = None,
+        prefer_track: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Run a single complete wave: select -> execute -> parse verified full-CV -> archive -> signal."""
-        self._sync_external_frontier_if_configured()
+        with self._lock:
+            self._sync_external_frontier_if_configured()
+            sota_st = self._maybe_signal_sota_fork()
 
         should_yield, reason = self._should_yield()
         if should_yield:
-            self._write_status("YIELDING", active_wave=None, note=f"Yielding compute slot: {reason}")
+            with self._lock:
+                self._write_status("YIELDING", active_wave=None, note=f"Yielding compute slot: {reason}")
             return {"action": "yielded", "reason": reason}
 
-        prop = self._pop_proposal()
-        all_cooldown = False
-        if prop is not None:
-            lineage_id = prop.lineage_id
-            family = prop.family
-            raw_cmd = prop.command
-            timeout_s = prop.timeout_seconds
-            extra_env = prop.env
-            source = f"scientist:{prop.proposal_id}"
-            hypothesis = prop.hypothesis
-        else:
-            spec, all_cooldown = self.archive.select_next_lineage(self.lineages)
-            lineage_id = spec.lineage_id
-            family = spec.family
-            raw_cmd = spec.command
-            timeout_s = spec.timeout_seconds
-            extra_env = spec.env
-            source = "ucb_lineage"
-            hypothesis = spec.description
+        with self._lock:
+            prop = self._pop_proposal()
+            all_cooldown = False
+            if prop is not None:
+                lineage_id = prop.lineage_id
+                family = prop.family
+                track = prop.track
+                raw_cmd = prop.command
+                timeout_s = prop.timeout_seconds
+                extra_env = prop.env
+                source = f"scientist:{prop.proposal_id}"
+                hypothesis = prop.hypothesis
+            else:
+                eff_track = prefer_track
+                if eff_track is None and sota_st.get("dual_track_active"):
+                    has_sota = any(sp.track == "sota_fork" for sp in self.lineages)
+                    has_native = any(sp.track == "native" for sp in self.lineages)
+                    if has_sota and has_native:
+                        # Dual-Track Parallel Policy: alternate / pair Track S (SOTA fork) with Track N (native)
+                        eff_track = "sota_fork" if ((self.archive.total_waves + slot_index) % 2 == 0) else "native"
+                    elif has_sota:
+                        eff_track = "sota_fork"
+                excl = set(exclude_lineage_ids or set()) | {
+                    aw["lineage_id"] for aw in self._active_waves.values()
+                }
+                spec, all_cooldown = self.archive.select_next_lineage(
+                    self.lineages, exclude_ids=excl, prefer_track=eff_track,
+                )
+                lineage_id = spec.lineage_id
+                family = spec.family
+                track = spec.track
+                raw_cmd = spec.command
+                timeout_s = spec.timeout_seconds
+                extra_env = spec.env
+                source = "sota_fork_ucb" if track == "sota_fork" else "ucb_lineage"
+                hypothesis = spec.description
 
-        wave_num = self.archive.total_waves + 1
-        seed = (wave_num * 1000003 + int(time.time())) & 0xFFFFFFFF
-        wave_id = f"w{wave_num:04d}-{lineage_id}-{seed % 100000:05d}"
-        wave_dir = self.state_dir / "waves" / wave_id
-        wave_dir.mkdir(parents=True, exist_ok=True)
-        result_json = wave_dir / "wave_result.json"
+            self._wave_seq += 1
+            wave_num = self.archive.total_waves + self._wave_seq
+            seed = (wave_num * 1000003 + slot_index * 7919 + int(time.time())) & 0xFFFFFFFF
+            wave_id = f"w{wave_num:04d}-{lineage_id}-{seed % 100000:05d}"
+            wave_dir = self.state_dir / "waves" / wave_id
+            wave_dir.mkdir(parents=True, exist_ok=True)
+            result_json = wave_dir / "wave_result.json"
 
-        subs = {
-            "{wave_id}": wave_id,
-            "{wave_dir}": str(wave_dir),
-            "{result_json}": str(result_json),
-            "{lineage_id}": lineage_id,
-            "{family}": family,
-            "{seed}": str(seed),
-            "{root}": str(self.root),
-            "{best_score}": str(self.archive.best_score if self.archive.best_score is not None else ""),
-        }
-        cmd = [
-            _multi_replace(str(tok), subs)
-            for tok in raw_cmd
-        ]
-        env = os.environ.copy()
-        env.update({k: _multi_replace(str(v), subs) for k, v in extra_env.items()})
-        env["RSI_WAVE_ID"] = wave_id
-        env["RSI_LINEAGE_ID"] = lineage_id
-        env["RSI_RESULT_JSON"] = str(result_json)
-        env["RSI_SEED"] = str(seed)
+            subs = {
+                "{wave_id}": wave_id,
+                "{wave_dir}": str(wave_dir),
+                "{result_json}": str(result_json),
+                "{lineage_id}": lineage_id,
+                "{family}": family,
+                "{track}": track,
+                "{slot_index}": str(slot_index),
+                "{seed}": str(seed),
+                "{root}": str(self.root),
+                "{best_score}": str(self.archive.best_score if self.archive.best_score is not None else ""),
+            }
+            cmd = [_multi_replace(str(tok), subs) for tok in raw_cmd]
+            env = os.environ.copy()
+            env.update({k: _multi_replace(str(v), subs) for k, v in extra_env.items()})
+            env["RSI_WAVE_ID"] = wave_id
+            env["RSI_LINEAGE_ID"] = lineage_id
+            env["RSI_TRACK"] = track
+            env["RSI_SLOT_INDEX"] = str(slot_index)
+            env["RSI_RESULT_JSON"] = str(result_json)
+            env["RSI_SEED"] = str(seed)
 
-        self._write_status(
-            "RUNNING_WAVE",
-            active_wave={
-                "wave_id": wave_id, "lineage_id": lineage_id, "family": family,
-                "source": source, "seed": seed, "started_at_utc": _utc_now(),
-                "hypothesis": hypothesis[:160],
-            },
-            note=f"Executing {wave_id} ({source})",
-        )
+            aw_info = {
+                "wave_id": wave_id, "lineage_id": lineage_id, "family": family, "track": track,
+                "slot_index": slot_index, "source": source, "seed": seed,
+                "started_at_utc": _utc_now(), "hypothesis": hypothesis[:160],
+            }
+            self._active_waves[wave_id] = aw_info
+            self._write_status(
+                "RUNNING_WAVE",
+                active_wave=aw_info,
+                note=f"Executing {len(self._active_waves)} parallel wave(s): {wave_id} ({source})",
+            )
 
         t0 = time.monotonic()
         err: Optional[str] = None
@@ -591,7 +774,6 @@ class EventDrivenRSIDaemon:
             elif result_json.is_file():
                 parsed = json.loads(result_json.read_text(encoding="utf-8"))
             else:
-                # Allow executor to print single JSON object on final stdout line
                 lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip().startswith("{")]
                 if lines:
                     parsed = json.loads(lines[-1])
@@ -606,37 +788,61 @@ class EventDrivenRSIDaemon:
         cand_score = parsed.get("candidate_score")
         if cand_score is not None:
             cand_score = float(cand_score)
-        rec = self.archive.record_outcome(
-            wave_id=wave_id,
-            lineage_id=lineage_id,
-            family=family,
-            candidate_score=cand_score,
-            is_full_cv=bool(parsed.get("is_full_cv", False)),
-            verified=bool(parsed.get("verified", False)),
-            elapsed_s=elapsed_s,
-            seed=seed,
-            artifact_path=parsed.get("artifact_path"),
-            improved_items=parsed.get("improved_items"),
-            worker_host=str(parsed.get("worker_host") or self.config.get("worker_host", "local")),
-            error=err or parsed.get("error"),
-            notes=str(parsed.get("notes") or hypothesis)[:240],
-            source=source,
-        )
 
-        # Event-driven 0-second Scientist signaling
-        if rec["kept"]:
-            self._emit_scientist_signal("NEW_RECORD", rec, force=True)
-        elif all_cooldown:
-            self._emit_scientist_signal("ALL_COOLDOWN_NEED_PIVOT", rec, force=False)
-        elif source.startswith("scientist:"):
-            self._emit_scientist_signal("SCIENTIST_PROPOSAL_COMPLETED", rec, force=False)
+        with self._lock:
+            self._active_waves.pop(wave_id, None)
+            rec = self.archive.record_outcome(
+                wave_id=wave_id,
+                lineage_id=lineage_id,
+                family=family,
+                candidate_score=cand_score,
+                is_full_cv=bool(parsed.get("is_full_cv", False)),
+                verified=bool(parsed.get("verified", False)),
+                elapsed_s=elapsed_s,
+                seed=seed,
+                artifact_path=parsed.get("artifact_path"),
+                improved_items=parsed.get("improved_items"),
+                worker_host=str(parsed.get("worker_host") or self.config.get("worker_host", "local")),
+                error=err or parsed.get("error"),
+                notes=str(parsed.get("notes") or hypothesis)[:240],
+                source=source,
+                track=track,
+            )
 
-        self._write_status(
-            "READY_NEXT",
-            active_wave=None,
-            note=f"Last={wave_id} score={rec['candidate_score']} kept={rec['kept']} elapsed={rec['elapsed_s']}s",
-        )
-        return rec
+            # Event-driven 0-second Scientist signaling
+            if rec["kept"]:
+                self._emit_scientist_signal("NEW_RECORD", rec, force=True)
+            elif all_cooldown:
+                self._emit_scientist_signal("ALL_COOLDOWN_NEED_PIVOT", rec, force=False)
+            elif source.startswith("scientist:"):
+                self._emit_scientist_signal("SCIENTIST_PROPOSAL_COMPLETED", rec, force=False)
+
+            self._write_status(
+                "RUNNING_WAVE" if self._active_waves else "READY_NEXT",
+                active_wave=(next(iter(self._active_waves.values())) if self._active_waves else None),
+                note=f"Last={wave_id} [{track}] score={rec['candidate_score']} kept={rec['kept']} elapsed={rec['elapsed_s']}s",
+            )
+            return rec
+
+    def run_parallel_batch(self, slots: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Execute up to `slots` orthogonal waves concurrently (e.g., Track S || Track N)."""
+        n_slots = max(1, int(slots if slots is not None else self.max_parallel_waves))
+        if n_slots == 1:
+            return [self.run_one_wave(slot_index=0)]
+        sota_st = self.archive.sota_dual_track_status()
+        has_sota = any(sp.track == "sota_fork" for sp in self.lineages)
+        has_native = any(sp.track == "native" for sp in self.lineages)
+        out: List[Dict[str, Any]] = []
+        with ThreadPoolExecutor(max_workers=n_slots) as ex:
+            futs = []
+            for idx in range(n_slots):
+                pref = None
+                if sota_st.get("dual_track_active") and has_sota and has_native:
+                    pref = "sota_fork" if (idx % 2 == 0) else "native"
+                futs.append(ex.submit(self.run_one_wave, slot_index=idx, prefer_track=pref))
+            for fut in as_completed(futs):
+                out.append(fut.result())
+        return out
 
     def run_forever(self, max_waves: Optional[int] = None) -> List[Dict[str, Any]]:
         results: List[Dict[str, Any]] = []
@@ -644,14 +850,18 @@ class EventDrivenRSIDaemon:
         yield_pause = float(self.config.get("yield_pause_seconds", 30.0))
         count = 0
         while max_waves is None or count < max_waves:
-            res = self.run_one_wave()
-            results.append(res)
-            if res.get("action") == "yielded":
+            slots = self.max_parallel_waves
+            if max_waves is not None:
+                slots = min(slots, max_waves - count)
+            batch = self.run_parallel_batch(slots=slots)
+            results.extend(batch)
+            if all(r.get("action") == "yielded" for r in batch):
                 if max_waves is not None:
                     break
                 time.sleep(yield_pause)
                 continue
-            count += 1
+            done_in_batch = sum(1 for r in batch if r.get("action") != "yielded")
+            count += done_in_batch
             if max_waves is None or count < max_waves:
                 time.sleep(inter_wave_pause)
         return results

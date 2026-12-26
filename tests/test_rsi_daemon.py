@@ -132,3 +132,52 @@ def test_daemon_yield_and_cli_step_status(tmp_path: Path, capsys) -> None:
     d_yield = EventDrivenRSIDaemon(tmp_path, cfg)
     res_y = d_yield.run_one_wave()
     assert res_y["action"] == "yielded"
+
+
+def test_dual_track_sota_fork_and_parallel_saturation(tmp_path: Path) -> None:
+    signals = []
+    cfg = {
+        "project_name": "dual-track-sota",
+        "direction": "max",
+        "initial_best_score": 0.770,
+        "max_parallel_waves": 2,
+        "signal_cooldown_seconds": 0,
+        "open_source_sota": {
+            "score": 0.792,
+            "label": "public_sota_0.792",
+            "mutation_variants": 3,
+        },
+        "lineages": [
+            {"lineage_id": "native_v26", "family": "native_backbone", "track": "native", "command": _worker_cmd(0.775)},
+            {"lineage_id": "native_oof", "family": "native_blend", "track": "native", "command": _worker_cmd(0.778)},
+        ],
+        "sota_fork_lineages": [
+            {"lineage_id": "sota_S0_repro", "family": "sota_fork", "command": _worker_cmd(0.791)},
+            {"lineage_id": "sota_S1_mutate", "family": "sota_fork", "command": _worker_cmd(0.798)},
+        ],
+    }
+    daemon = EventDrivenRSIDaemon(tmp_path, cfg, on_scientist_signal=lambda p: (signals.append(p) or True, "ok"))
+
+    # Before waves: dual-track SOTA fork MUST be active because 0.792 > 0.770
+    st0 = daemon.archive.sota_dual_track_status()
+    assert st0["dual_track_active"] is True
+    assert st0["mode"] == "DUAL_TRACK_SOTA_FORK"
+    assert abs(st0["gap"] - 0.022) < 1e-6
+
+    # Parallel batch of 2 MUST run Track S and Track N simultaneously (never pausing Track N!)
+    batch1 = daemon.run_parallel_batch(slots=2)
+    assert len(batch1) == 2
+    tracks_run = {r["track"] for r in batch1}
+    assert tracks_run == {"sota_fork", "native"}
+    assert any(s["event_type"] == "SOTA_FORK_REQUIRED" for s in signals)
+
+    # Next parallel batch runs sota_S1_mutate (0.798) -> beats SOTA 0.792 & graduates to LEADING_SOTA!
+    batch2 = daemon.run_parallel_batch(slots=2)
+    assert len(batch2) == 2
+    assert daemon.archive.best_score == 0.798
+    st_after = daemon.archive.sota_dual_track_status()
+    assert st_after["dual_track_active"] is False
+    assert st_after["mode"] == "LEADING_SOTA"
+    assert daemon.archive.track_stats["sota_fork"]["waves"] >= 2
+    assert daemon.archive.track_stats["native"]["waves"] >= 2
+
