@@ -8,14 +8,24 @@ from .models import (
     Proposal,
     SplitTier,
 )
+from .rsi_daemon import (
+    EventDrivenRSIDaemon,
+    EvolutionaryArchive,
+    LineageSpec,
+    ScientistProposal,
+)
 
 __all__ = [
     "BranchConfig",
+    "EventDrivenRSIDaemon",
+    "EvolutionaryArchive",
     "ExperimentRecord",
     "FailureClass",
     "JobSupervisor",
+    "LineageSpec",
     "Proposal",
+    "ScientistProposal",
     "SplitTier",
     "classify_job_kind",
 ]
-__version__ = "0.3.0"
+__version__ = "0.4.0"

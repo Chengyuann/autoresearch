@@ -20,6 +20,7 @@ from .bench import render_benchmark_markdown, run_field_benchmark
 from .job_runner import JobSupervisor
 from .ledger import ExperimentLedger, check_candidate_against_frontier
 from .models import Proposal
+from .rsi_daemon import EventDrivenRSIDaemon, ScientistProposal
 from .security import (
     check_submission_quota,
     require_clean_git_snapshot,
@@ -156,6 +157,47 @@ def _cmd_job(args: argparse.Namespace, trailing_cmd: List[str]) -> int:
     return 1
 
 
+def _cmd_rsi(args: argparse.Namespace, trailing_cmd: List[str]) -> int:
+    root = Path(args.root).resolve()
+    cfg_path = Path(args.config) if args.config else (root / ".rsi_daemon/config.json")
+    act = args.rsi_action
+    if act == "status":
+        st_p = root / ".rsi_daemon/rsi_daemon_status.json"
+        if st_p.is_file():
+            print(st_p.read_text(encoding="utf-8"))
+            return 0
+        print(json.dumps({"ok": False, "error": "rsi_daemon_status.json not found"}, indent=2))
+        return 1
+    if not cfg_path.is_file():
+        print(json.dumps({"ok": False, "error": f"config not found: {cfg_path}"}, indent=2))
+        return 2
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    daemon = EventDrivenRSIDaemon(root, cfg)
+    if act == "enqueue":
+        if not trailing_cmd:
+            print(json.dumps({"ok": False, "error": "missing command after --"}, indent=2))
+            return 2
+        prop = ScientistProposal(
+            proposal_id=args.proposal_id or f"sci-{int(args.timeout)}-{args.lineage}",
+            lineage_id=args.lineage,
+            family=args.family or args.lineage,
+            hypothesis=args.hypothesis,
+            command=trailing_cmd,
+            timeout_seconds=args.timeout,
+        )
+        qlen = daemon.enqueue_proposal(prop)
+        print(json.dumps({"ok": True, "queued": qlen, "proposal_id": prop.proposal_id}, ensure_ascii=False, indent=2))
+        return 0
+    if act == "step":
+        res = daemon.run_one_wave()
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    if act == "run":
+        daemon.run_forever(max_waves=args.max_waves)
+        return 0
+    return 1
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
     if "--" in raw:
@@ -215,6 +257,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_job.add_argument("--job-kind", choices=("compute", "test", "watcher", "io"), default=None)
     p_job.add_argument("--allow-watcher", action="store_true")
 
+    p_rsi = sub.add_parser("rsi", help="Event-driven RSI daemon & evolutionary archive")
+    p_rsi.add_argument("rsi_action", choices=("run", "step", "enqueue", "status"))
+    p_rsi.add_argument("--root", default=".")
+    p_rsi.add_argument("--config", default=None)
+    p_rsi.add_argument("--max-waves", type=int, default=None)
+    p_rsi.add_argument("--lineage", default="scientist_custom")
+    p_rsi.add_argument("--family", default="")
+    p_rsi.add_argument("--proposal-id", default="")
+    p_rsi.add_argument("--hypothesis", default="")
+    p_rsi.add_argument("--timeout", type=int, default=1800)
+
     args = parser.parse_args(head)
     if args.cmd == "init":
         return _cmd_init(args)
@@ -228,6 +281,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _cmd_verify_submit(args)
     if args.cmd == "job":
         return _cmd_job(args, tail)
+    if args.cmd == "rsi":
+        return _cmd_rsi(args, tail)
     return 1
 
 

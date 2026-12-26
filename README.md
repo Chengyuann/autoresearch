@@ -34,6 +34,10 @@
    提供冻结文件 SHA-256 核验、敏感字段与私钥扫描、每次运行独立随机盐匿名化、Git 工作区干净与提交哈希校验、每日/总量/GPU 并发配额与 `--candidate-score` 前沿落后预检；推荐使用按资源正交切分的 4 通道并行拓扑（GPU 训练 / 数据与权重上传 / 异步提交与只读退避轮询 / 主线程建模与融合），彻底避免多代理串行审批导致效率下滑。
 6. **内置 Field Benchmark v1 实战自测基准（`autoresearch_core/bench.py`）**  
    通过 `autoresearch bench --window-hours 12` 自动从 Git 历史、`events.jsonl`、`job_events.jsonl` 与可选 Token/群聊日志计算 **6 大硬指标（有效建模代码占比 MSR、认证产出转化率 CYR、算力有效训练比 ECR、单位提分 Token 成本 TPC、真自进化复用与停滞逃逸 RSI、协作通信摩擦 CFI）** 与 **3 条反刷分惩罚项（Trap A 反无涨分代码/单测膨胀、Trap B 反零正式提交或无认证冠军封顶、Trap C 反落后外部 SOTA 仍死抠局部最优封顶 50 分）**，可直接用于横向测评不同模型与多代理协作策略的真实科研效率。
+7. **事件驱动 RSI 守护引擎与 MAP-Elites / UCB 进化档案库（`autoresearch_core/rsi_daemon.py`）**  
+   彻底打破“固定 cron 等 LLM 醒来才派单”的 30 分钟空闲黑洞，采用 **0 秒事件驱动双层闭环**：
+   - **内层（Executor Daemon + `EvolutionaryArchive`）**：一个波次结束即刻触发下一波（0 秒空窗），自动按 MAP-Elites / UCB 调度多条正交算子谱系，内置 **2-strike 冷却 + 反自锁保底**（全员冷却时立刻发 `ALL_COOLDOWN_NEED_PIVOT` 信号并解冻最优谱系继续跑，永不降到 0% 算力）、外部前沿同步、礼让检测（`yield_check_command`，检测到人类/Scientist 手动重任务自动礼让并在结束后秒级接棒）以及严格完整 CV 账本（`cv_ledger.jsonl`，拒收未校验或碎片分数）。
+   - **外层（LLM Scientist 异步热注入）**：仅在 `NEW_RECORD` / `ALL_COOLDOWN_NEED_PIVOT` / `SCIENTIST_PROPOSAL_COMPLETED` 时通过 `NEXT_SCIENTIST_SIGNAL.json` 与回调即时唤醒 Scientist；Scientist 随时可向 `scientist_queue.json` 热注入新算子提案，无需重启守护进程即可在下一波以最高优先级执行。
 
 ---
 
@@ -49,6 +53,7 @@ autoresearch/
 │   ├── diff_replay.py     # 反事实差分计划与源码变更强制 Canary 双重核验
 │   ├── ledger.py          # 单一事实源、UCB/硬停滞切断、待审背压限流与 <100 行 Packet 编译
 │   ├── bench.py           # Field Benchmark v1 实战效率与 RSI 质量自动测评引擎
+│   ├── rsi_daemon.py      # 事件驱动 0 秒波次 RSI 守护引擎 + MAP-Elites/UCB 进化档案库
 │   └── cli.py             # 统一命令行入口
 ├── configs/
 │   └── project_spec.example.json
@@ -59,7 +64,8 @@ autoresearch/
 │   ├── RETROSPECTIVE_AND_DESIGN_RULES.md
 │   └── ADOPTION_CHECKLIST.md
 └── tests/
-    └── test_autoresearch_core.py
+    ├── test_autoresearch_core.py
+    └── test_rsi_daemon.py
 ```
 
 ---
@@ -95,6 +101,12 @@ python3 -m autoresearch_core.cli bench --root /path/to/your_project --window-hou
 # 7. 正式提交前执行 Git 干净度、冻结文件哈希、配额与外部前沿差距预检
 python3 -m autoresearch_core.cli verify-submit --root /path/to/your_project --daily-used 1 --total-used 1 --candidate-score 0.785
 
-# 8. 运行全套单元测试与回归测试
+# 8. 运行事件驱动 RSI 守护引擎（单步试跑 / 常驻循环 / Scientist 热注入提案 / 查看档案库状态）
+python3 -m autoresearch_core.cli rsi step --root /path/to/your_project --config .rsi_daemon/config.json
+python3 -m autoresearch_core.cli rsi run  --root /path/to/your_project --config .rsi_daemon/config.json
+python3 -m autoresearch_core.cli rsi enqueue --root /path/to/your_project --id prop01 --lineage new_op --family structural --hypothesis "New structural operator" -- python3 run_wave.py
+python3 -m autoresearch_core.cli rsi status --root /path/to/your_project
+
+# 9. 运行全套单元测试与回归测试
 python3 -m pytest -v
 ```
