@@ -24,6 +24,7 @@ from .rsi_daemon import EventDrivenRSIDaemon, ScientistProposal
 from .security import (
     check_submission_quota,
     require_clean_git_snapshot,
+    sha256_file,
     verify_frozen_files,
 )
 
@@ -64,8 +65,51 @@ def _cmd_verify_submit(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": False, "reason": "frozen_files_changed", "violations": violations}, indent=2))
         return 2
 
+    warnings: List[str] = []
+    daily_used = args.daily_used
+    if daily_used is None:
+        daily_used = 0
+        warnings.append("daily_used_not_supplied_defaulted_to_0")
+    if args.candidate_score is None and spec.get("frontier_target"):
+        warnings.append("candidate_score_not_supplied_frontier_guard_skipped")
+
+    exp_check = None
+    if args.exp_id:
+        recs = {r.exp_id: r for r in ledger.load_records()}
+        rec = recs.get(args.exp_id)
+        if rec is None:
+            print(json.dumps({"ok": False, "reason": "exp_id_not_found", "exp_id": args.exp_id}, indent=2))
+            return 7
+        if rec.status != "COMPLETED":
+            print(json.dumps({"ok": False, "reason": f"exp_not_completed:{rec.status}", "exp_id": args.exp_id}, indent=2))
+            return 7
+        if rec.git_commit and not git_snap.commit_sha.startswith(rec.git_commit) and not rec.git_commit.startswith(git_snap.commit_sha):
+            print(json.dumps({
+                "ok": False,
+                "reason": "exp_git_commit_mismatch",
+                "exp_id": args.exp_id,
+                "exp_commit": rec.git_commit,
+                "head_commit": git_snap.commit_sha,
+            }, indent=2))
+            return 7
+        exp_check = {"exp_id": rec.exp_id, "status": rec.status, "git_commit": rec.git_commit}
+
+    artifact_check = None
+    if args.artifact:
+        art_p = Path(args.artifact)
+        if not art_p.is_absolute():
+            art_p = (root / art_p).resolve()
+        if not art_p.is_file():
+            print(json.dumps({"ok": False, "reason": "artifact_missing", "artifact": str(art_p)}, indent=2))
+            return 8
+        artifact_check = {
+            "path": str(art_p),
+            "bytes": art_p.stat().st_size,
+            "sha256": sha256_file(art_p),
+        }
+
     q = check_submission_quota(
-        daily_used=args.daily_used,
+        daily_used=daily_used,
         daily_cap=int(spec.get("daily_submission_cap", 5)),
         total_used=args.total_used,
         total_cap=spec.get("formal_submission_budget_total"),
@@ -81,9 +125,12 @@ def _cmd_verify_submit(args: argparse.Namespace) -> int:
         "git_commit": git_snap.commit_sha,
         "git_branch": git_snap.branch,
         "frozen_files_checked": len(frozen),
+        "exp_check": exp_check,
+        "artifact_check": artifact_check,
         "quota_reason": q.reason,
         "frontier_guard": f_guard,
         "fallback_mode": q.fallback_mode,
+        "warnings": warnings,
     }
     print(json.dumps(out, ensure_ascii=False, indent=2))
     if not f_guard["allowed"]:
@@ -142,7 +189,16 @@ def _cmd_job(args: argparse.Namespace, trailing_cmd: List[str]) -> int:
             allow_watcher=args.allow_watcher,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
-        return 5 if res.get("action") == "blocked_watcher_job" else 0
+        action = res.get("action")
+        if action == "blocked_watcher_job":
+            return 5
+        if action == "blocked_resource_busy":
+            return 3
+        if action == "spawn_failed":
+            return 1
+        if action == "completed_sync" and (res.get("job") or {}).get("status") != "succeeded":
+            return 1
+        return 0
     if act == "status":
         rec = sup.get(args.id)
         print(json.dumps(rec, ensure_ascii=False, indent=2))
@@ -185,6 +241,7 @@ def _cmd_rsi(args: argparse.Namespace, trailing_cmd: List[str]) -> int:
         if not trailing_cmd:
             print(json.dumps({"ok": False, "error": "missing command after --"}, indent=2))
             return 2
+        deps = [d.strip() for item in (args.depends_on or []) for d in item.split(",") if d.strip()]
         prop = ScientistProposal(
             proposal_id=args.proposal_id or f"sci-{int(args.timeout)}-{args.lineage}",
             lineage_id=args.lineage,
@@ -193,6 +250,7 @@ def _cmd_rsi(args: argparse.Namespace, trailing_cmd: List[str]) -> int:
             command=trailing_cmd,
             timeout_seconds=args.timeout,
             track=args.track,
+            depends_on=deps,
         )
         qlen = EventDrivenRSIDaemon.enqueue_proposal_file(root, prop)
         print(json.dumps({"ok": True, "queued": qlen, "proposal_id": prop.proposal_id, "track": prop.track}, ensure_ascii=False, indent=2))
@@ -249,14 +307,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_bench.add_argument("--days-to-deadline", type=float, default=None)
     p_bench.add_argument("--json", action="store_true")
 
-    p_ver = sub.add_parser("verify-submit", help="Pre-flight clean-Git, frozen-file & quota check")
+    p_ver = sub.add_parser("verify-submit", help="Pre-flight clean-Git, frozen-file, artifact & quota check")
     p_ver.add_argument("--root", default=".")
-    p_ver.add_argument("--daily-used", type=int, default=0)
+    p_ver.add_argument("--daily-used", type=int, default=None)
     p_ver.add_argument("--total-used", type=int, default=0)
     p_ver.add_argument("--active-gpu-slots", type=int, default=0)
     p_ver.add_argument("--free-gpu-seconds", type=float, default=None)
     p_ver.add_argument("--min-gpu-seconds", type=float, default=0.0)
     p_ver.add_argument("--candidate-score", type=float, default=None, help="Optional local verified score checked against frontier_target")
+    p_ver.add_argument("--exp-id", default=None, help="Optional experiment ID verified as COMPLETED on current HEAD commit")
+    p_ver.add_argument("--artifact", default=None, help="Optional submission artifact path to verify existence & SHA-256")
 
     p_job = sub.add_parser("job", help="Manage detached background jobs")
     p_job.add_argument("job_action", choices=("start", "status", "list", "prune", "_run"))
@@ -282,6 +342,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_rsi.add_argument("--hypothesis", default="")
     p_rsi.add_argument("--timeout", type=int, default=1800)
     p_rsi.add_argument("--track", choices=("native", "sota_fork"), default="native")
+    p_rsi.add_argument("--depends-on", action="append", default=[], help="Prerequisite lineage ID(s), e.g. sota_S0_repro")
     p_rsi.add_argument("--score", type=float, default=None)
     p_rsi.add_argument("--label", default="open_source_sota")
     p_rsi.add_argument("--source-url", default="")

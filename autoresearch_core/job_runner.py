@@ -180,12 +180,59 @@ class JobSupervisor:
     def _refresh_liveness(self, record: Dict[str, Any]) -> Dict[str, Any]:
         if record.get("status") in ("starting", "running"):
             pid = record.get("runner_pid")
-            if pid and not _pid_alive(pid):
-                record["status"] = "failed"
-                record["failure_class"] = FailureClass.TRANSIENT_INFRA.value
-                record["failure_reason"] = "Runner process disappeared unexpectedly"
-                record["finished_at_utc"] = utc_now_iso()
-                self._save_job(record)
+            child_pid = record.get("child_pid")
+            if pid is None:
+                # Stale starting state where runner never launched (e.g. crash between save and Popen)
+                created_raw = record.get("created_at_utc")
+                stale = False
+                if created_raw:
+                    try:
+                        age_s = (datetime.now(timezone.utc) - datetime.fromisoformat(created_raw)).total_seconds()
+                        stale = age_s > 60.0
+                    except ValueError:
+                        stale = False
+                if stale:
+                    record["status"] = "failed"
+                    record["failure_class"] = FailureClass.TRANSIENT_INFRA.value
+                    record["failure_reason"] = "Runner process never spawned (stale starting state)"
+                    record["finished_at_utc"] = utc_now_iso()
+                    self._save_job(record)
+                    self._append_event({
+                        "at_utc": utc_now_iso(),
+                        "event": "job_finished",
+                        "job_id": record.get("job_id"),
+                        "resource": record.get("resource"),
+                        "job_kind": record.get("job_kind", "compute"),
+                        "exp_id": record.get("exp_id"),
+                        "status": "failed",
+                        "exit_code": None,
+                        "failure_class": FailureClass.TRANSIENT_INFRA.value,
+                        "elapsed_seconds": 0.0,
+                    })
+            elif not _pid_alive(pid):
+                if child_pid and _pid_alive(child_pid):
+                    # Child is still occupying the hardware resource -> keep mutex held until child exits!
+                    record["status"] = "running"
+                    record["failure_reason"] = "Runner exited while child_pid is still alive; holding resource mutex"
+                    self._save_job(record)
+                else:
+                    record["status"] = "failed"
+                    record["failure_class"] = FailureClass.TRANSIENT_INFRA.value
+                    record["failure_reason"] = "Runner process disappeared unexpectedly"
+                    record["finished_at_utc"] = utc_now_iso()
+                    self._save_job(record)
+                    self._append_event({
+                        "at_utc": utc_now_iso(),
+                        "event": "job_finished",
+                        "job_id": record.get("job_id"),
+                        "resource": record.get("resource"),
+                        "job_kind": record.get("job_kind", "compute"),
+                        "exp_id": record.get("exp_id"),
+                        "status": "failed",
+                        "exit_code": None,
+                        "failure_class": FailureClass.TRANSIENT_INFRA.value,
+                        "elapsed_seconds": 0.0,
+                    })
         return record
 
     def get(self, job_id: str) -> Optional[Dict[str, Any]]:
@@ -284,14 +331,34 @@ class JobSupervisor:
                     "--id",
                     job_id,
                 ]
-                proc = subprocess.Popen(
-                    runner_cmd,
-                    cwd=str(self.project_root),
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
+                try:
+                    proc = subprocess.Popen(
+                        runner_cmd,
+                        cwd=str(self.project_root),
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                except Exception as exc:
+                    record["status"] = "failed"
+                    record["failure_class"] = FailureClass.TRANSIENT_INFRA.value
+                    record["failure_reason"] = f"Failed to spawn detached runner: {exc}"
+                    record["finished_at_utc"] = utc_now_iso()
+                    self._save_job(record)
+                    self._append_event({
+                        "at_utc": utc_now_iso(),
+                        "event": "job_finished",
+                        "job_id": job_id,
+                        "resource": resource,
+                        "job_kind": resolved_kind,
+                        "exp_id": exp_id,
+                        "status": "failed",
+                        "exit_code": 127,
+                        "failure_class": FailureClass.TRANSIENT_INFRA.value,
+                        "elapsed_seconds": 0.0,
+                    })
+                    return {"action": "spawn_failed", "job": record, "error": str(exc)}
                 record["runner_pid"] = proc.pid
                 self._save_job(record)
                 self._append_event({
@@ -314,6 +381,9 @@ class JobSupervisor:
             record = self.get(job_id)
             if record is None:
                 raise KeyError(f"Unknown job_id: {job_id}")
+            if record.get("status") != "starting":
+                # Atomic state-transition guard: prevent double execution of running/terminal jobs (P1-9)
+                return record
             record["status"] = "running"
             record["runner_pid"] = os.getpid()
             record["started_at_utc"] = utc_now_iso()
@@ -324,38 +394,47 @@ class JobSupervisor:
 
         timed_out = False
         exit_code: Optional[int] = None
+        spawn_error: Optional[str] = None
         t0 = time.monotonic()
 
         with log_path.open("w", encoding="utf-8") as log_f:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(self.project_root),
-                stdin=subprocess.DEVNULL,
-                stdout=log_f,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-            with self.locked():
-                rec_live = self.get(job_id) or {}
-                rec_live["child_pid"] = proc.pid
-                self._save_job(rec_live)
-
             try:
-                exit_code = proc.wait(timeout=timeout_s)
-            except subprocess.TimeoutExpired:
-                timed_out = True
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(self.project_root),
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_f,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            except Exception as exc:
+                spawn_error = f"Failed to launch command: {exc}"
+                log_f.write(spawn_error + "\n")
+                exit_code = 127
+                proc = None
+
+            if proc is not None:
+                with self.locked():
+                    rec_live = self.get(job_id) or {}
+                    rec_live["child_pid"] = proc.pid
+                    self._save_job(rec_live)
+
                 try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-                except OSError:
-                    pass
-                try:
-                    proc.wait(timeout=5)
+                    exit_code = proc.wait(timeout=timeout_s)
                 except subprocess.TimeoutExpired:
+                    timed_out = True
                     try:
-                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
                     except OSError:
                         pass
-                exit_code = proc.returncode if proc.returncode is not None else 124
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                        except OSError:
+                            pass
+                    exit_code = proc.returncode if proc.returncode is not None else 124
 
         elapsed_s = round(time.monotonic() - t0, 2)
         log_tail = ""
@@ -363,8 +442,12 @@ class JobSupervisor:
             raw = log_path.read_text(encoding="utf-8", errors="replace")
             log_tail = raw[-4000:]
 
-        fail_cls = classify_failure(exit_code, timed_out, log_tail)
-        status = "succeeded" if (not timed_out and exit_code == 0) else ("timed_out" if timed_out else "failed")
+        fail_cls = FailureClass.CODE_OR_CONTRACT.value if spawn_error else classify_failure(exit_code, timed_out, log_tail)
+        status = (
+            "failed"
+            if spawn_error
+            else ("succeeded" if (not timed_out and exit_code == 0) else ("timed_out" if timed_out else "failed"))
+        )
 
         with self.locked():
             record = self.get(job_id) or {}
@@ -373,9 +456,13 @@ class JobSupervisor:
             record["elapsed_seconds"] = elapsed_s
             record["failure_class"] = fail_cls
             record["failure_reason"] = (
-                f"Timed out after {timeout_s}s"
-                if timed_out
-                else ("" if exit_code == 0 else f"Exit code {exit_code} ({fail_cls})")
+                spawn_error
+                if spawn_error
+                else (
+                    f"Timed out after {timeout_s}s"
+                    if timed_out
+                    else ("" if exit_code == 0 else f"Exit code {exit_code} ({fail_cls})")
+                )
             )
             record["finished_at_utc"] = utc_now_iso()
             self._save_job(record)

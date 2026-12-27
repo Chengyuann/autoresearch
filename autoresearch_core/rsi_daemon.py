@@ -1,4 +1,4 @@
-"""Event-Driven Recursive Self-Improvement (RSI) Loop Daemon & Evolutionary Archive (v0.6.0).
+"""Event-Driven Recursive Self-Improvement (RSI) Loop Daemon & Evolutionary Archive (v0.7.0).
 
 Pure Python standard-library engine that decouples:
   - Deterministic Executor & Full-CV Verifier (0-second inter-wave latency, multi-slot concurrency)
@@ -9,8 +9,10 @@ Pure Python standard-library engine that decouples:
       * Strict Local-CV vs Online-LB separation for Dual-Track Open-Source SOTA Fork (P0-4)
       * Immutable signal history + honest delivery accounting outside scheduling lock (P1-1)
       * Cross-process file locking + `sota_override.json` inbox + durable in-flight proposals (P1-2)
+      * Explicit `depends_on` lineage/proposal gate (S0 reproduction before S1..S3 mutations, P1-3)
       * Scale-invariant UCB reward + immutable launch-time parent score tracking (P1-4)
       * Persistent monotonic wave numbering + crash-safe score validation + bounded memory (P1-5/P1-7)
+      * First-principles RSI Velocity telemetry (`distinct_hypotheses/h`, `real_improvement_rate`, `winner_inheritance_lag_s`)
 
 Zero external dependencies. Drop-in reusable across any ML / algorithmic competition via a JSON spec.
 """
@@ -19,7 +21,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import math
 import os
@@ -113,6 +115,7 @@ class LineageSpec:
     env: Dict[str, str] = field(default_factory=dict)
     track: str = "native"  # native | sota_fork
     stochastic: bool = True  # False = deterministic one-shot; requires mutation instead of verbatim replay
+    depends_on: List[str] = field(default_factory=list)  # Prerequisite lineage IDs (e.g. S0 before S1..S3)
 
 
 @dataclass
@@ -133,12 +136,13 @@ class LineageState:
     last_score: Optional[float] = None
     best_score: Optional[float] = None
     last_seed: int = 0
-    status: str = "ACTIVE"  # ACTIVE | COOLDOWN | ERROR_COOLDOWN | RETIRED_FOR_PARENT
+    status: str = "ACTIVE"  # ACTIVE | COOLDOWN | ERROR_COOLDOWN | RETIRED_FOR_PARENT | BLOCKED_DEPS
     # Persisted executable spec for dynamically promoted Scientist winners (P0-1)
     command: List[str] = field(default_factory=list)
     timeout_seconds: int = 1800
     env: Dict[str, str] = field(default_factory=dict)
     stochastic: bool = True
+    depends_on: List[str] = field(default_factory=list)
     promoted_from_proposal: Optional[str] = None
 
 
@@ -154,6 +158,7 @@ class ScientistProposal:
     env: Dict[str, str] = field(default_factory=dict)
     track: str = "native"  # native | sota_fork
     stochastic: bool = True
+    depends_on: List[str] = field(default_factory=list)
 
 
 class EvolutionaryArchive:
@@ -292,8 +297,27 @@ class EvolutionaryArchive:
             return True
         return False
 
+    def _deps_satisfied(self, depends_on: List[str]) -> Tuple[bool, List[str]]:
+        """Check whether all prerequisite lineages have at least one verified, healthy Full-CV wave (P1-3)."""
+        unmet: List[str] = []
+        for dep_id in depends_on:
+            dep_st = self.lineages.get(dep_id)
+            if dep_st is None or dep_st.pulls <= 0 or dep_st.last_score is None or dep_st.consecutive_failures > 0:
+                unmet.append(dep_id)
+        return (len(unmet) == 0), unmet
+
+    def _blocked_sota_dependencies(self) -> Dict[str, List[str]]:
+        blocked: Dict[str, List[str]] = {}
+        for lid, st in sorted(self.lineages.items()):
+            if st.track == "sota_fork" and st.depends_on:
+                ok, unmet = self._deps_satisfied(st.depends_on)
+                if not ok:
+                    blocked[lid] = unmet
+        return blocked
+
     def sota_dual_track_status(self) -> Dict[str, Any]:
         """Compare public Open-Source SOTA strictly against verified Online LB (P0-4: never local CV!)."""
+        blocked_deps = self._blocked_sota_dependencies()
         if not self.open_source_sota or self.open_source_sota.get("score") is None:
             return {
                 "configured": False,
@@ -309,6 +333,7 @@ class EvolutionaryArchive:
                 "native_waves": self.track_stats["native"]["waves"],
                 "sota_best": self.track_stats["sota_fork"]["best_score"],
                 "native_best": self.track_stats["native"]["best_score"],
+                "blocked_sota_lineages": blocked_deps,
             }
         sota_score = float(self.open_source_sota["score"])
         min_gap = float(self.open_source_sota.get("min_gap", 1e-6))
@@ -338,6 +363,7 @@ class EvolutionaryArchive:
             "native_waves": self.track_stats["native"]["waves"],
             "sota_best": self.track_stats["sota_fork"]["best_score"],
             "native_best": self.track_stats["native"]["best_score"],
+            "blocked_sota_lineages": blocked_deps,
             "recommended_action": (
                 f"Online LB ({self.best_online_lb}) trails public SOTA ({sota_score}); fork Track S (S0 repro + S1..S{m_vars}) in parallel with Track N."
                 if behind else "Verified online LB leads or matches public SOTA; continue full-saturation RSI."
@@ -356,12 +382,14 @@ class EvolutionaryArchive:
                     timeout_seconds=sp.timeout_seconds,
                     env=dict(sp.env),
                     stochastic=sp.stochastic,
+                    depends_on=list(sp.depends_on),
                 )
             else:
                 st = self.lineages[sp.lineage_id]
                 st.family = sp.family
                 st.track = sp.track
                 st.stochastic = sp.stochastic
+                st.depends_on = list(sp.depends_on)
                 if sp.description:
                     st.description = sp.description
                 if sp.command and not st.command:
@@ -385,6 +413,7 @@ class EvolutionaryArchive:
                         env=dict(st.env),
                         track=st.track,
                         stochastic=st.stochastic,
+                        depends_on=list(st.depends_on),
                     )
                 )
         return out
@@ -450,32 +479,45 @@ class EvolutionaryArchive:
             raise ValueError("No lineages configured")
         self.register_lineages(specs)
         excl = exclude_ids or set()
-        pool = [sp for sp in specs if sp.lineage_id not in excl] or list(specs)
-        if prefer_track:
-            track_pool = [sp for sp in pool if sp.track == prefer_track]
-            if track_pool:
-                pool = track_pool
+        base_pool = [sp for sp in specs if sp.lineage_id not in excl] or list(specs)
 
-        next_wave_idx = self.total_waves + 1
+        def _evaluate_pool(cand_pool: List[LineageSpec]) -> Tuple[List[Tuple[float, LineageSpec]], List[LineageSpec]]:
+            next_wave_idx = self.total_waves + 1
+            elig: List[Tuple[float, LineageSpec]] = []
+            non_ret: List[LineageSpec] = []
+            for sp in cand_pool:
+                st = self.lineages[sp.lineage_id]
+                if sp.depends_on:
+                    deps_ok, _ = self._deps_satisfied(sp.depends_on)
+                    if not deps_ok:
+                        st.status = "BLOCKED_DEPS"
+                        continue
+                if st.status == "RETIRED_FOR_PARENT":
+                    continue
+                non_ret.append(sp)
+                if st.cooldown_until_wave >= next_wave_idx:
+                    st.status = "ERROR_COOLDOWN" if st.consecutive_failures > 0 else "COOLDOWN"
+                    continue
+                st.status = "ACTIVE"
+                elig.append((self.ucb_score(st, sp.priority_bonus), sp))
+            return elig, non_ret
+
         eligible: List[Tuple[float, LineageSpec]] = []
         non_retired: List[LineageSpec] = []
-        for sp in pool:
-            st = self.lineages[sp.lineage_id]
-            if st.status == "RETIRED_FOR_PARENT":
-                continue
-            non_retired.append(sp)
-            if st.cooldown_until_wave >= next_wave_idx:
-                st.status = "ERROR_COOLDOWN" if st.consecutive_failures > 0 else "COOLDOWN"
-                continue
-            st.status = "ACTIVE"
-            eligible.append((self.ucb_score(st, sp.priority_bonus), sp))
+        if prefer_track:
+            track_pool = [sp for sp in base_pool if sp.track == prefer_track]
+            if track_pool:
+                eligible, non_retired = _evaluate_pool(track_pool)
+        if not eligible and not non_retired:
+            # Fallback to full non-excluded pool when preferred track is waiting on S0 deps or retired
+            eligible, non_retired = _evaluate_pool(base_pool)
 
         if eligible:
             eligible.sort(key=lambda pair: (-pair[0], pair[1].lineage_id))
             return eligible[0][1], False, False
 
         if not non_retired:
-            # Every lineage in pool is genuinely exhausted on the current parent frontier -> require pivot!
+            # Every runnable lineage is genuinely exhausted (or blocked on unmet deps) -> require pivot!
             return None, True, True
 
         # Non-retired lineages are only in short cooldown -> lift cooldown on best non-retired & signal pivot
@@ -714,6 +756,7 @@ class EventDrivenRSIDaemon:
                     env=dict(item.get("env") or {}),
                     track=str(item.get("track", "native")),
                     stochastic=bool(item.get("stochastic", True)),
+                    depends_on=list(item.get("depends_on") or []),
                 )
                 for item in (config.get("lineages") or [])
             ]
@@ -729,6 +772,7 @@ class EventDrivenRSIDaemon:
                         env=dict(item.get("env") or {}),
                         track="sota_fork",
                         stochastic=bool(item.get("stochastic", True)),
+                        depends_on=list(item.get("depends_on") or []),
                     )
                 )
             # Re-attach any dynamically promoted Scientist winning lineages from prior runs (P0-1)
@@ -809,12 +853,20 @@ class EventDrivenRSIDaemon:
             return []
 
     def _claim_proposal(self) -> Optional[ScientistProposal]:
-        """Atomically claim head proposal into inflight_proposals.json until completion (P1-2)."""
+        """Atomically claim first dependency-ready proposal into inflight_proposals.json (P1-2 & P1-3)."""
         with _file_lock(self.lock_path):
             queue = self._read_queue_unlocked()
             if not queue:
                 return None
-            first = queue.pop(0)
+            pick_idx: Optional[int] = None
+            for idx, item in enumerate(queue):
+                deps = list(item.get("depends_on") or [])
+                if not deps or self.archive._deps_satisfied(deps)[0]:
+                    pick_idx = idx
+                    break
+            if pick_idx is None:
+                return None
+            first = queue.pop(pick_idx)
             _atomic_write_json(self.queue_path, {"items": queue})
             prop = ScientistProposal(
                 proposal_id=str(first.get("proposal_id") or f"prop-{int(time.time())}"),
@@ -827,6 +879,7 @@ class EventDrivenRSIDaemon:
                 env=dict(first.get("env") or {}),
                 track=str(first.get("track") or "native"),
                 stochastic=bool(first.get("stochastic", True)),
+                depends_on=list(first.get("depends_on") or []),
             )
             inflight: Dict[str, Any] = {}
             if self.inflight_path.is_file():
@@ -1028,6 +1081,7 @@ class EventDrivenRSIDaemon:
             "active_waves": list(self._active_waves.values()),
             "sota_dual_track": snap["sota_dual_track"],
             "track_stats": snap["track_stats"],
+            "rsi_velocity": compute_rsi_velocity(self.archive.cv_ledger_path),
             "lineages": snap["lineages"],
         }
         _atomic_write_json(self.status_path, payload)
@@ -1321,6 +1375,116 @@ class EventDrivenRSIDaemon:
             if max_waves is None or count < max_waves:
                 time.sleep(inter_wave_pause)
         return results
+
+
+def compute_rsi_velocity(
+    cv_ledger_path: Path,
+    *,
+    window_hours: float = 12.0,
+    now_utc: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """First-principles RSI Velocity over trailing `window_hours`.
+
+    Measures REAL scientific throughput instead of raw wave count or CPU utilization:
+      - distinct_hypotheses_per_hour: unique (lineage_id, hypothesis_sig) verified on Full-CV per hour
+      - real_improvement_rate_pct: fraction of verified Full-CV waves that strictly beat global best
+      - avg_gain_per_win: mean verified improvement per kept win
+      - winner_inheritance_lag_s: median seconds from a kept win until the next wave launches on its score
+    """
+    now = now_utc or datetime.now(timezone.utc)
+    cutoff = now - timedelta(hours=max(0.1, float(window_hours)))
+    rows: List[Tuple[datetime, Dict[str, Any]]] = []
+    if Path(cv_ledger_path).is_file():
+        for raw in Path(cv_ledger_path).read_text(encoding="utf-8", errors="replace").splitlines():
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                rec = json.loads(raw)
+                ts_raw = rec.get("at_utc")
+                ts = datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00")) if ts_raw else now
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=timezone.utc)
+                rows.append((ts, rec))
+            except Exception:
+                continue
+
+    rows.sort(key=lambda pair: pair[0])
+    win_rows = [(ts, r) for ts, r in rows if ts >= cutoff]
+
+    total_waves = len(win_rows)
+    verified_rows = [
+        (ts, r) for ts, r in win_rows
+        if r.get("verified") is True and r.get("is_full_cv") is True and not r.get("error")
+        and r.get("candidate_score") is not None
+    ]
+    verified_waves = len(verified_rows)
+    hyp_keys = {
+        (str(r.get("lineage_id") or ""), str(r.get("notes") or "")[:80].strip())
+        for _, r in verified_rows
+    }
+    distinct_hypotheses = len(hyp_keys)
+    kept_rows = [(ts, r) for ts, r in verified_rows if r.get("kept") is True]
+    kept_wins = len(kept_rows)
+
+    # Effective active span within window (floor at 1.0h so a 5-minute burst doesn't inflate /h by 12x)
+    if len(win_rows) >= 2:
+        span_h = max(1.0, min(float(window_hours), (win_rows[-1][0] - win_rows[0][0]).total_seconds() / 3600.0))
+    else:
+        span_h = max(1.0, float(window_hours))
+
+    hyp_per_h = distinct_hypotheses / span_h
+    waves_per_h = verified_waves / span_h
+    win_rate = (kept_wins / float(verified_waves)) if verified_waves > 0 else 0.0
+    gains = [max(0.0, float(r.get("gain") or 0.0)) for _, r in kept_rows]
+    total_gain = sum(gains)
+    avg_gain = (total_gain / float(kept_wins)) if kept_wins > 0 else 0.0
+    velocity_index = hyp_per_h * win_rate * avg_gain
+
+    # Winner inheritance lag across all recorded wins (how fast subsequent waves adopt the new parent score)
+    lags: List[float] = []
+    uninherited_winners = 0
+    for idx, (ts_w, rec_w) in enumerate(rows):
+        if rec_w.get("kept") is not True or rec_w.get("candidate_score") is None:
+            continue
+        w_score = float(rec_w["candidate_score"])
+        found = False
+        for ts_n, rec_n in rows[idx + 1:]:
+            p_sc = rec_n.get("parent_score")
+            if p_sc is not None and abs(float(p_sc) - w_score) <= 1e-9:
+                el_n = max(0.0, float(rec_n.get("elapsed_s") or 0.0))
+                lag_s = max(0.0, (ts_n - ts_w).total_seconds() - el_n)
+                lags.append(round(lag_s, 2))
+                found = True
+                break
+        if not found:
+            uninherited_winners += 1
+
+    median_lag: Optional[float] = None
+    latest_lag: Optional[float] = None
+    if lags:
+        s_lags = sorted(lags)
+        mid = len(s_lags) // 2
+        median_lag = s_lags[mid] if len(s_lags) % 2 == 1 else round((s_lags[mid - 1] + s_lags[mid]) / 2.0, 2)
+        latest_lag = lags[-1]
+
+    return {
+        "window_hours": round(float(window_hours), 2),
+        "effective_span_hours": round(span_h, 2),
+        "total_waves": total_waves,
+        "verified_waves": verified_waves,
+        "distinct_hypotheses": distinct_hypotheses,
+        "distinct_hypotheses_per_hour": round(hyp_per_h, 3),
+        "verified_waves_per_hour": round(waves_per_h, 3),
+        "kept_wins": kept_wins,
+        "real_improvement_rate_pct": round(100.0 * win_rate, 2),
+        "total_gain": round(total_gain, 6),
+        "avg_gain_per_win": round(avg_gain, 6),
+        "rsi_velocity_index": round(velocity_index, 6),
+        "winner_inheritance_lag_s": median_lag,
+        "latest_winner_inheritance_lag_s": latest_lag,
+        "uninherited_winners": uninherited_winners,
+    }
 
 
 def _multi_replace(text: str, mapping: Dict[str, str]) -> str:

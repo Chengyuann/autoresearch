@@ -13,6 +13,7 @@ from .rsi_daemon import (
     EvolutionaryArchive,
     LineageSpec,
     ScientistProposal,
+    compute_rsi_velocity,
 )
 
 __all__ = [
@@ -27,5 +28,6 @@ __all__ = [
     "ScientistProposal",
     "SplitTier",
     "classify_job_kind",
+    "compute_rsi_velocity",
 ]
-__version__ = "0.6.0"
+__version__ = "0.7.0"

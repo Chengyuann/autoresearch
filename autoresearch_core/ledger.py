@@ -10,6 +10,7 @@ Design invariants:
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -149,6 +150,7 @@ class ExperimentLedger:
         self.spec_path = self.state_dir / "project_spec.json"
         self.proposals_path = self.state_dir / "proposals.json"
         self.graph_path = self.state_dir / "graph.json"
+        self.gate_cache_path = self.state_dir / "gate_cache.json"
         self.packet_path = self.state_dir / "NEXT_RESEARCH_PACKET.md"
 
     def ensure_initialized(self, spec: Optional[Dict[str, Any]] = None) -> None:
@@ -374,20 +376,75 @@ class ExperimentLedger:
             "suggested_branch": suggested_branch,
         }
 
+    @staticmethod
+    def _gate_cache_key(
+        rec: ExperimentRecord,
+        parent: Optional[ExperimentRecord],
+        domain_weights: Optional[Dict[str, float]],
+        direction: str,
+    ) -> str:
+        payload = {
+            "v": 2,
+            "direction": direction,
+            "domain_weights": domain_weights,
+            "rec": {
+                "exp_id": rec.exp_id,
+                "parent_exp_id": rec.parent_exp_id,
+                "narrow_pattern_hits": rec.narrow_pattern_hits,
+                "ast_branches": rec.ast_branches,
+                "splits": rec.splits,
+            },
+            "parent": (
+                {
+                    "exp_id": parent.exp_id,
+                    "ast_branches": parent.ast_branches,
+                    "splits": parent.splits,
+                }
+                if parent is not None
+                else None
+            ),
+        }
+        blob = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
     def build_snapshot(self) -> Dict[str, Any]:
         """Compile authoritative `graph.json` and concise `<100` line `NEXT_RESEARCH_PACKET.md`."""
         self.ensure_initialized()
         spec = self.load_spec()
         stale_h = float(spec.get("stale_in_flight_hours", 48.0))
         domain_weights = spec.get("domain_weights")
+        metric_direction = str(spec.get("metric_direction", "max")).lower()
+        if metric_direction not in ("max", "min"):
+            metric_direction = "max"
         records = self.load_records(stale_in_flight_hours=stale_h)
         by_id = {r.exp_id: r for r in records}
+
+        # P2-2: Reuse cached paired-bootstrap gate results for unchanged (rec, parent) pairs -> O(1) incremental
+        old_cache: Dict[str, Dict[str, Any]] = {}
+        if self.gate_cache_path.is_file():
+            try:
+                raw_c = json.loads(self.gate_cache_path.read_text(encoding="utf-8"))
+                if isinstance(raw_c, dict):
+                    old_cache = raw_c
+            except Exception:
+                old_cache = {}
+        new_cache: Dict[str, Dict[str, Any]] = {}
+        cache_dirty = False
 
         gate_by_id: Dict[str, Dict[str, Any]] = {}
         nodes_out: List[Dict[str, Any]] = []
         for rec in records:
             parent = by_id.get(rec.parent_exp_id) if rec.parent_exp_id else None
-            gate_info = evaluate_promotion_gate(rec, parent, domain_weights=domain_weights)
+            ckey = self._gate_cache_key(rec, parent, domain_weights, metric_direction)
+            cached = old_cache.get(ckey)
+            if isinstance(cached, dict) and "gate" in cached:
+                gate_info = cached
+            else:
+                gate_info = evaluate_promotion_gate(
+                    rec, parent, domain_weights=domain_weights, direction=metric_direction,
+                )
+                cache_dirty = True
+            new_cache[ckey] = gate_info
             gate_by_id[rec.exp_id] = gate_info
 
             exp_sp = rec.get_split(SplitTier.EXPLORE)
@@ -401,8 +458,8 @@ class ExperimentLedger:
                 "failure_class": rec.failure_class,
                 "explore_mean": round(exp_sp.mean_score, 4) if (exp_sp and exp_sp.mean_score is not None) else None,
                 "audit_mean": round(aud_sp.mean_score, 4) if (aud_sp and aud_sp.mean_score is not None) else None,
-                "audit_reg_score": compute_tier_score(rec, SplitTier.AUDIT),
-                "explore_reg_score": compute_tier_score(rec, SplitTier.EXPLORE),
+                "audit_reg_score": compute_tier_score(rec, SplitTier.AUDIT, direction=metric_direction),
+                "explore_reg_score": compute_tier_score(rec, SplitTier.EXPLORE, direction=metric_direction),
                 "gate": gate_info["gate"],
                 "compared_tier": gate_info["compared_tier"],
                 "paired": gate_info["paired"],
@@ -410,19 +467,24 @@ class ExperimentLedger:
                 "formal_public_score": rec.formal_public_score,
             })
 
-        audit_champion = select_audit_champion(records, gate_by_id)
+        if cache_dirty or len(new_cache) != len(old_cache):
+            tmp_c = self.gate_cache_path.with_suffix(".json.tmp")
+            tmp_c.write_text(json.dumps(new_cache, ensure_ascii=False) + "\n", encoding="utf-8")
+            tmp_c.replace(self.gate_cache_path)
+
+        audit_champion = select_audit_champion(records, gate_by_id, direction=metric_direction)
 
         # Best explore-only diagnostic (explicitly labeled non-champion)
         explore_candidates = [
             r for r in records
             if r.status == "COMPLETED"
-            and compute_tier_score(r, SplitTier.EXPLORE) is not None
+            and compute_tier_score(r, SplitTier.EXPLORE, direction=metric_direction) is not None
             and not gate_by_id[r.exp_id]["gate"].startswith("BLOCKED_")
         ]
-        explore_best = max(
-            explore_candidates,
-            key=lambda r: float(compute_tier_score(r, SplitTier.EXPLORE) or -1e9),
-            default=None,
+        explore_best = (
+            min(explore_candidates, key=lambda r: float(compute_tier_score(r, SplitTier.EXPLORE, direction="min") or 1e18), default=None)
+            if metric_direction == "min"
+            else max(explore_candidates, key=lambda r: float(compute_tier_score(r, SplitTier.EXPLORE, direction="max") or -1e9), default=None)
         )
 
         # Domain EVI computed from Audit champion (or explore best if no audit yet)

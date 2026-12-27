@@ -1,17 +1,20 @@
-"""Unit & regression tests for EventDrivenRSIDaemon, EvolutionaryArchive, and v0.6.0 audit fixes."""
+"""Unit & regression tests for EventDrivenRSIDaemon, EvolutionaryArchive, and v0.6.0/v0.7.0 audit fixes."""
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import subprocess
 import sys
 
-from autoresearch_core import bench, diff_replay, evaluator, models
+from autoresearch_core import bench, diff_replay, evaluator, job_runner, ledger, models
 from autoresearch_core.cli import main as cli_main
 from autoresearch_core.rsi_daemon import (
     EventDrivenRSIDaemon,
     EvolutionaryArchive,
     LineageSpec,
     ScientistProposal,
+    compute_rsi_velocity,
 )
 
 
@@ -231,3 +234,237 @@ def test_p1_6_p1_7_p1_8_audit_regression_fixes(tmp_path: Path) -> None:
     rep = bench.run_field_benchmark(tmp_path, window_hours=12.0)
     assert rep["score"] == 0.0
     assert any(t["trap"] == "TRAP_D_IDLE_NO_ACTIVITY" for t in rep["traps_triggered"])
+
+
+def test_p1_3_s0_dependency_gate_blocks_mutations_until_repro_passes(tmp_path: Path) -> None:
+    """P1-3: S1..S3 mutation lineages and dependent Scientist proposals MUST wait for verified S0 reproduction."""
+    cfg = {
+        "project_name": "sota-deps",
+        "direction": "max",
+        "initial_best_score": 0.75,
+        "initial_online_lb": 0.76,
+        "max_parallel_waves": 2,
+        "open_source_sota": {"score": 0.80, "label": "pub_sota", "mutation_variants": 2},
+        "lineages": [
+            {"lineage_id": "native_1", "family": "native", "track": "native", "command": _worker_cmd(0.755)},
+        ],
+        "sota_fork_lineages": [
+            {"lineage_id": "sota_S0_repro", "family": "sota_fork", "command": _worker_cmd(0.795)},
+            {
+                "lineage_id": "sota_S1_mut",
+                "family": "sota_fork",
+                "depends_on": ["sota_S0_repro"],
+                "command": _worker_cmd(0.810),
+            },
+        ],
+    }
+    daemon = EventDrivenRSIDaemon(tmp_path, cfg)
+
+    # Enqueue a Scientist proposal gated on S0 -> must NOT be claimed before S0 completes!
+    daemon.enqueue_proposal(
+        ScientistProposal(
+            proposal_id="sci-s2",
+            lineage_id="sota_S2_hybrid",
+            family="sota_fork",
+            hypothesis="SOTA + native hybrid",
+            command=_worker_cmd(0.820),
+            track="sota_fork",
+            depends_on=["sota_S0_repro"],
+        )
+    )
+    st_before = daemon.archive.sota_dual_track_status()
+    assert "sota_S1_mut" in st_before["blocked_sota_lineages"]
+    assert daemon._claim_proposal() is None  # Still waiting on S0!
+
+    # If slot 0 is running S0, slot 1 asking for sota_fork MUST fall back to native_1 (NOT launch S1!)
+    picked_slot1, _, _ = daemon.archive.select_next_lineage(
+        daemon.lineages, exclude_ids={"sota_S0_repro"}, prefer_track="sota_fork"
+    )
+    assert picked_slot1 is not None and picked_slot1.lineage_id == "native_1"
+
+    # Wave 1 runs S0 repro (since S1 & sci-s2 are blocked on S0)
+    r1 = daemon.run_one_wave(prefer_track="sota_fork")
+    assert r1["lineage_id"] == "sota_S0_repro"
+    assert r1["kept"] is True
+
+    # S0 passed verified Full-CV -> S1 and sci-s2 immediately unlock!
+    st_after = daemon.archive.sota_dual_track_status()
+    assert st_after["blocked_sota_lineages"] == {}
+    r2 = daemon.run_one_wave()
+    assert r2["lineage_id"] == "sota_S2_hybrid"  # Claimed queued proposal now that S0 succeeded!
+    assert r2["candidate_score"] == 0.820
+
+
+def test_compute_rsi_velocity_metrics_and_winner_inheritance_lag(tmp_path: Path) -> None:
+    """RSI Velocity must distinguish 1 repeated hypothesis from distinct hypotheses and measure winner inheritance lag."""
+    t0 = datetime(2026, 12, 27, 10, 0, 0, tzinfo=timezone.utc)
+    cv_path = tmp_path / "cv_ledger.jsonl"
+    rows = []
+    # 5 identical zero-gain waves of same hypothesis -> counts as 1 distinct hypothesis, NOT 5
+    for i in range(5):
+        rows.append({
+            "wave_id": f"w{i+1}", "lineage_id": "op_a", "notes": "same_fixed_op",
+            "at_utc": (t0 + timedelta(minutes=i)).isoformat(), "elapsed_s": 10.0,
+            "parent_score": 123672.0, "candidate_score": 123672.0, "gain": 0.0,
+            "is_full_cv": True, "verified": True, "kept": False, "error": None,
+        })
+    # 1 winning wave at t0 + 10m improving 123672 -> 123670 (gain=2.0)
+    rows.append({
+        "wave_id": "w6", "lineage_id": "op_b", "notes": "subdag_exact_k12",
+        "at_utc": (t0 + timedelta(minutes=10)).isoformat(), "elapsed_s": 30.0,
+        "parent_score": 123672.0, "candidate_score": 123670.0, "gain": 2.0,
+        "is_full_cv": True, "verified": True, "kept": True, "error": None,
+    })
+    # Next wave finishes 35s after w6 with elapsed_s=20s -> launched 15s after w6 on parent_score=123670!
+    rows.append({
+        "wave_id": "w7", "lineage_id": "op_a", "notes": "same_fixed_op",
+        "at_utc": (t0 + timedelta(minutes=10, seconds=35)).isoformat(), "elapsed_s": 20.0,
+        "parent_score": 123670.0, "candidate_score": 123670.0, "gain": 0.0,
+        "is_full_cv": True, "verified": True, "kept": False, "error": None,
+    })
+    cv_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    vel = compute_rsi_velocity(cv_path, window_hours=12.0, now_utc=t0 + timedelta(hours=1))
+    assert vel["verified_waves"] == 7
+    assert vel["distinct_hypotheses"] == 2
+    assert vel["kept_wins"] == 1
+    assert vel["avg_gain_per_win"] == 2.0
+    assert vel["winner_inheritance_lag_s"] == 15.0
+    assert vel["uninherited_winners"] == 0
+    assert vel["rsi_velocity_index"] > 0
+
+
+def test_p1_6_direction_min_and_missing_parent_gate() -> None:
+    """P1-6: evaluator supports direction='min' and blocks dangling parent_exp_id."""
+    parent = models.ExperimentRecord(
+        exp_id="p_min", created_at_utc="2026-12-27T00:00:00+00:00", branch="b", ast_branches=20,
+        splits={"audit": models.SplitResult(
+            tier="audit", complete=True, mean_score=123687.0,
+            per_task={"t1": {"domain": "d", "score": 123687.0}, "t2": {"domain": "d", "score": 123687.0}},
+        ).to_dict()},
+    )
+    cand_better = models.ExperimentRecord(
+        exp_id="c_better", created_at_utc="2026-12-27T00:01:00+00:00", branch="b", parent_exp_id="p_min", ast_branches=20,
+        splits={"audit": models.SplitResult(
+            tier="audit", complete=True, mean_score=123670.0,
+            per_task={"t1": {"domain": "d", "score": 123670.0}, "t2": {"domain": "d", "score": 123670.0}},
+        ).to_dict()},
+    )
+    cand_worse = models.ExperimentRecord(
+        exp_id="c_worse", created_at_utc="2026-12-27T00:02:00+00:00", branch="b", parent_exp_id="p_min", ast_branches=20,
+        splits={"audit": models.SplitResult(
+            tier="audit", complete=True, mean_score=123700.0,
+            per_task={"t1": {"domain": "d", "score": 123700.0}, "t2": {"domain": "d", "score": 123700.0}},
+        ).to_dict()},
+    )
+    cand_orphan = models.ExperimentRecord(
+        exp_id="c_orphan", created_at_utc="2026-12-27T00:03:00+00:00", branch="b", parent_exp_id="does_not_exist",
+        splits={"audit": models.SplitResult(tier="audit", complete=True, mean_score=100.0).to_dict()},
+    )
+
+    g_parent = evaluator.evaluate_promotion_gate(parent, None, direction="min")
+    g_better = evaluator.evaluate_promotion_gate(cand_better, parent, direction="min")
+    g_worse = evaluator.evaluate_promotion_gate(cand_worse, parent, direction="min")
+    g_orphan = evaluator.evaluate_promotion_gate(cand_orphan, None, direction="min")
+
+    assert g_better["gate"] == "ELIGIBLE_AUDIT"
+    assert g_better["paired"]["weighted_delta"] == 17.0
+    assert g_worse["gate"] == "BLOCKED_REGRESSION"
+    assert g_orphan["gate"] == "BLOCKED_MISSING_PARENT"
+
+    champ = evaluator.select_audit_champion(
+        [parent, cand_better, cand_worse, cand_orphan],
+        {"p_min": g_parent, "c_better": g_better, "c_worse": g_worse, "c_orphan": g_orphan},
+        direction="min",
+    )
+    assert champ is not None and champ.exp_id == "c_better"
+
+
+def test_p1_9_p1_10_p2_2_job_supervisor_verify_submit_and_gate_cache(tmp_path: Path, monkeypatch, capsys) -> None:
+    """P1-9 (spawn error, atomic run_registered, CLI exit codes), P1-10 (verify-submit exp/artifact), P2-2 (gate cache)."""
+    # --- P1-9: JobSupervisor handles missing binary cleanly & guards double execution ---
+    sup = job_runner.JobSupervisor(tmp_path)
+    res_bad = sup.start(
+        job_id="job-missing-bin",
+        resource="cpu-1",
+        command=["__nonexistent_binary_for_test_xyz__"],
+        detached=False,
+    )
+    assert res_bad["job"]["status"] == "failed"
+    assert res_bad["job"]["exit_code"] == 127
+    assert res_bad["job"]["failure_class"] == models.FailureClass.CODE_OR_CONTRACT.value
+
+    # Re-running already-finished job MUST be a no-op (atomic starting->running guard)
+    res_again = sup.run_registered("job-missing-bin")
+    assert res_again["status"] == "failed"
+
+    # CLI exit codes: failing sync job -> 1, resource busy -> 3
+    rc_fail = cli_main([
+        "job", "start", "--root", str(tmp_path), "--id", "cli-fail-1", "--resource", "cpu-cli",
+        "--sync", "--", sys.executable, "-c", "import sys; sys.exit(2)",
+    ])
+    _ = capsys.readouterr()
+    assert rc_fail == 1
+
+    rc_bg = cli_main([
+        "job", "start", "--root", str(tmp_path), "--id", "cli-bg-1", "--resource", "gpu-mutex",
+        "--", sys.executable, "-c", "import time; time.sleep(2)",
+    ])
+    _ = capsys.readouterr()
+    assert rc_bg == 0
+    rc_busy = cli_main([
+        "job", "start", "--root", str(tmp_path), "--id", "cli-bg-2", "--resource", "gpu-mutex",
+        "--", sys.executable, "-c", "print('dup')",
+    ])
+    _ = capsys.readouterr()
+    assert rc_busy == 3
+
+    # --- P1-10 & P2-2: verify-submit (--exp-id, --artifact) & ledger gate_cache.json ---
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True)
+    (repo / ".gitignore").write_text(".autoresearch/\nsub.csv\n", encoding="utf-8")
+    (repo / "model.py").write_text("X = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, stdout=subprocess.DEVNULL)
+    head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    led = ledger.ExperimentLedger(repo)
+    led.ensure_initialized(spec={"project_name": "cache-test", "branches": {"b1": {"description": "b1"}}})
+    led.append_record(models.ExperimentRecord(
+        exp_id="e1", created_at_utc="2026-12-27T00:00:00+00:00", branch="b1", git_commit=head_sha,
+        splits={"audit": models.SplitResult(tier="audit", complete=True, mean_score=0.70, per_task={"t1": {"domain": "d", "score": 0.70}}).to_dict()},
+    ))
+    led.append_record(models.ExperimentRecord(
+        exp_id="e2", created_at_utc="2026-12-27T00:01:00+00:00", branch="b1", parent_exp_id="e1", git_commit=head_sha,
+        splits={"audit": models.SplitResult(tier="audit", complete=True, mean_score=0.75, per_task={"t1": {"domain": "d", "score": 0.75}}).to_dict()},
+    ))
+
+    # First snapshot populates gate_cache.json; second snapshot MUST hit cache (0 evaluate_promotion_gate calls!)
+    _ = led.build_snapshot()
+    assert led.gate_cache_path.is_file()
+    calls = {"n": 0}
+    orig_eval = ledger.evaluate_promotion_gate
+
+    def _counted_eval(*a, **kw):
+        calls["n"] += 1
+        return orig_eval(*a, **kw)
+
+    monkeypatch.setattr(ledger, "evaluate_promotion_gate", _counted_eval)
+    _ = led.build_snapshot()
+    assert calls["n"] == 0
+
+    # verify-submit checks --exp-id and --artifact
+    sub_csv = repo / "sub.csv"
+    sub_csv.write_text("id,pred\n1,0.5\n", encoding="utf-8")
+    assert cli_main(["verify-submit", "--root", str(repo), "--exp-id", "missing_exp"]) == 7
+    _ = capsys.readouterr()
+    assert cli_main(["verify-submit", "--root", str(repo), "--exp-id", "e2", "--artifact", "no_such.csv"]) == 8
+    _ = capsys.readouterr()
+    rc_ok = cli_main(["verify-submit", "--root", str(repo), "--exp-id", "e2", "--artifact", str(sub_csv)])
+    out_ok = json.loads(capsys.readouterr().out)
+    assert rc_ok == 0
+    assert out_ok["artifact_check"]["sha256"]
+    assert "daily_used_not_supplied_defaulted_to_0" in out_ok["warnings"]

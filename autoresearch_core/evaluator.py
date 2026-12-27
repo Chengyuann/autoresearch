@@ -134,12 +134,17 @@ def stratified_paired_bootstrap(
     n_boot: int = 2000,
     seed: int = 42,
     domain_weights: Optional[Dict[str, float]] = None,
+    direction: str = "max",
 ) -> Optional[Dict[str, Any]]:
     """Domain-stratified equal-weight paired bootstrap vs parent.
 
     Preserves official multi-domain equal-weight evaluation even when domains have
     unequal task counts (e.g. 30 ALF / 60 WS / 60 HP).
+    Positive `weighted_delta` ALWAYS indicates candidate improved over parent
+    regardless of whether `direction` is `"max"` or `"min"`.
     """
+    if direction not in ("max", "min"):
+        raise ValueError(f"Unsupported direction: {direction}")
     common = sorted(set(cand_per_task) & set(parent_per_task))
     if not common:
         return None
@@ -150,7 +155,8 @@ def stratified_paired_bootstrap(
         c_row = cand_per_task[tid]
         p_row = parent_per_task[tid]
         dom = str(c_row.get("domain") or p_row.get("domain") or "default")
-        diff = float(c_row["score"]) - float(p_row["score"])
+        raw_diff = float(c_row["score"]) - float(p_row["score"])
+        diff = (-raw_diff) if direction == "min" else raw_diff
         by_domain[dom].append(diff)
         if diff > 1e-6:
             wins += 1
@@ -216,8 +222,11 @@ def compute_tier_score(
     std_penalty: float = 0.02,
     gen_gap_penalty: float = 0.20,
     rule_penalty: float = 0.005,
+    direction: str = "max",
 ) -> Optional[float]:
     """Compute regularized score strictly within ONE split tier (never cross-tier)."""
+    if direction not in ("max", "min"):
+        raise ValueError(f"Unsupported direction: {direction}")
     sp = record.get_split(tier)
     if not sp or not sp.complete or sp.mean_score is None:
         return None
@@ -229,13 +238,16 @@ def compute_tier_score(
     if tier in (SplitTier.AUDIT, SplitTier.LOCKBOX):
         exp_sp = record.get_split(SplitTier.EXPLORE)
         if exp_sp and exp_sp.complete and exp_sp.mean_score is not None:
-            gen_gap = max(0.0, float(exp_sp.mean_score) - mean_s)
+            if direction == "min":
+                gen_gap = max(0.0, mean_s - float(exp_sp.mean_score))
+            else:
+                gen_gap = max(0.0, float(exp_sp.mean_score) - mean_s)
 
     pen_rules = float(record.narrow_pattern_hits + record.low_support_literals)
-    return round(
-        mean_s - gen_gap_penalty * gen_gap - std_penalty * std_s - rule_penalty * pen_rules,
-        6,
-    )
+    penalty = gen_gap_penalty * gen_gap + std_penalty * std_s + rule_penalty * pen_rules
+    if direction == "min":
+        return round(mean_s + penalty, 6)
+    return round(mean_s - penalty, 6)
 
 
 def evaluate_promotion_gate(
@@ -244,12 +256,15 @@ def evaluate_promotion_gate(
     *,
     min_ci95_low_for_complexity_add: float = -0.005,
     domain_weights: Optional[Dict[str, float]] = None,
+    direction: str = "max",
 ) -> Dict[str, Any]:
     """Strict same-tier promotion decision vs parent.
 
     Guarantees that a candidate NEVER passes by comparing its `explore` score against
-    its parent's harder `audit` score.
+    its parent's harder `audit` score, and never bypasses gates via a missing parent_exp_id.
     """
+    if direction not in ("max", "min"):
+        raise ValueError(f"Unsupported direction: {direction}")
     if cand.narrow_pattern_hits > 0:
         return {
             "gate": "BLOCKED_NARROW_PATTERNS",
@@ -260,6 +275,14 @@ def evaluate_promotion_gate(
         }
 
     if parent is None:
+        if cand.parent_exp_id:
+            return {
+                "gate": "BLOCKED_MISSING_PARENT",
+                "compared_tier": None,
+                "paired": None,
+                "delta_ast_branches": None,
+                "reason": f"Declared parent_exp_id={cand.parent_exp_id!r} was not found in ledger",
+            }
         has_audit = bool(cand.get_split(SplitTier.AUDIT) and cand.get_split(SplitTier.AUDIT).complete)
         return {
             "gate": "ELIGIBLE_AUDIT" if has_audit else "ELIGIBLE_EXPLORE_ONLY",
@@ -313,9 +336,11 @@ def evaluate_promotion_gate(
             c_sp.per_task,
             p_sp.per_task,
             domain_weights=domain_weights,
+            direction=direction,
         )
 
-    score_delta = float(c_sp.mean_score) - float(p_sp.mean_score)
+    raw_delta = float(c_sp.mean_score) - float(p_sp.mean_score)
+    score_delta = (-raw_delta) if direction == "min" else raw_delta
 
     # Hard rule 1: if same-tier score failed to beat parent while AST branches grew -> BLOCK
     if score_delta <= 1e-6 and (delta_ast or 0) > 0:
@@ -378,8 +403,12 @@ def evaluate_promotion_gate(
 def select_audit_champion(
     records: Sequence[ExperimentRecord],
     gate_by_id: Dict[str, Dict[str, Any]],
+    *,
+    direction: str = "max",
 ) -> Optional[ExperimentRecord]:
     """Select global champion strictly from Audit-verified eligible candidates."""
+    if direction not in ("max", "min"):
+        raise ValueError(f"Unsupported direction: {direction}")
     eligible: List[Tuple[Tuple[float, float, float], ExperimentRecord]] = []
     for rec in records:
         if rec.status != "COMPLETED":
@@ -388,11 +417,12 @@ def select_audit_champion(
         if gate != "ELIGIBLE_AUDIT":
             continue
         audit_sp = rec.get_split(SplitTier.AUDIT)
-        audit_reg = compute_tier_score(rec, SplitTier.AUDIT)
+        audit_reg = compute_tier_score(rec, SplitTier.AUDIT, direction=direction)
         if audit_sp is None or not audit_sp.complete or audit_sp.mean_score is None or audit_reg is None:
             continue
         neg_std = -(float(audit_sp.cross_domain_std) if audit_sp.cross_domain_std is not None else 9.0)
-        eligible.append(((audit_reg, float(audit_sp.mean_score), neg_std), rec))
+        sign = -1.0 if direction == "min" else 1.0
+        eligible.append(((sign * audit_reg, sign * float(audit_sp.mean_score), neg_std), rec))
     if not eligible:
         return None
     eligible.sort(key=lambda item: item[0], reverse=True)
