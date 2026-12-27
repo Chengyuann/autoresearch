@@ -117,6 +117,8 @@ class LineageSpec:
     track: str = "native"  # native | sota_fork
     stochastic: bool = True  # False = deterministic one-shot; requires mutation instead of verbatim replay
     depends_on: List[str] = field(default_factory=list)  # Prerequisite lineage IDs (e.g. S0 before S1..S3)
+    branch_kind: str = "incumbent_refine"  # sota_fork | novel_paradigm | incumbent_refine | ablation
+    incubation_budget: int = 4
 
 
 @dataclass
@@ -137,7 +139,7 @@ class LineageState:
     last_score: Optional[float] = None
     best_score: Optional[float] = None
     last_seed: int = 0
-    status: str = "ACTIVE"  # ACTIVE | COOLDOWN | ERROR_COOLDOWN | RETIRED_FOR_PARENT | BLOCKED_DEPS
+    status: str = "ACTIVE"  # ACTIVE | INCUBATING | COOLDOWN | ERROR_COOLDOWN | RETIRED_FOR_PARENT | BLOCKED_DEPS
     # Persisted executable spec for dynamically promoted Scientist winners (P0-1)
     command: List[str] = field(default_factory=list)
     timeout_seconds: int = 1800
@@ -145,6 +147,8 @@ class LineageState:
     stochastic: bool = True
     depends_on: List[str] = field(default_factory=list)
     promoted_from_proposal: Optional[str] = None
+    branch_kind: str = "incumbent_refine"
+    incubation_budget: int = 4
 
 
 @dataclass
@@ -160,6 +164,8 @@ class ScientistProposal:
     track: str = "native"  # native | sota_fork
     stochastic: bool = True
     depends_on: List[str] = field(default_factory=list)
+    branch_kind: str = "incumbent_refine"
+    incubation_budget: int = 4
 
 
 class EvolutionaryArchive:
@@ -248,6 +254,8 @@ class EvolutionaryArchive:
             clean = {k: v for k, v in raw.items() if k in known_fields}
             clean.setdefault("track", "native")
             clean.setdefault("zero_streak_on_parent", clean.get("consecutive_zero_gain", 0))
+            clean.setdefault("branch_kind", "sota_fork" if clean["track"] == "sota_fork" else "incumbent_refine")
+            clean.setdefault("incubation_budget", 4)
             self.lineages[lid] = LineageState(**clean)
 
     def _unretire_all_for_new_parent(self) -> None:
@@ -373,6 +381,7 @@ class EvolutionaryArchive:
 
     def register_lineages(self, specs: List[LineageSpec]) -> None:
         for sp in specs:
+            eff_kind = sp.branch_kind or ("sota_fork" if sp.track == "sota_fork" else "incumbent_refine")
             if sp.lineage_id not in self.lineages:
                 self.lineages[sp.lineage_id] = LineageState(
                     lineage_id=sp.lineage_id,
@@ -384,6 +393,8 @@ class EvolutionaryArchive:
                     env=dict(sp.env),
                     stochastic=sp.stochastic,
                     depends_on=list(sp.depends_on),
+                    branch_kind=eff_kind,
+                    incubation_budget=max(1, int(sp.incubation_budget)),
                 )
             else:
                 st = self.lineages[sp.lineage_id]
@@ -391,6 +402,8 @@ class EvolutionaryArchive:
                 st.track = sp.track
                 st.stochastic = sp.stochastic
                 st.depends_on = list(sp.depends_on)
+                st.branch_kind = eff_kind
+                st.incubation_budget = max(1, int(sp.incubation_budget))
                 if sp.description:
                     st.description = sp.description
                 if sp.command and not st.command:
@@ -415,6 +428,8 @@ class EvolutionaryArchive:
                         track=st.track,
                         stochastic=st.stochastic,
                         depends_on=list(st.depends_on),
+                        branch_kind=st.branch_kind,
+                        incubation_budget=st.incubation_budget,
                     )
                 )
         return out
@@ -458,8 +473,9 @@ class EvolutionaryArchive:
         avg_norm_gain = (max(0.0, st.total_gain) / float(st.pulls)) / scale
         gain_bonus = math.log1p(avg_norm_gain) * 0.25
         explore = self.ucb_c * math.sqrt(math.log(max(2, self.total_waves + 1)) / float(st.pulls))
+        incubation_bonus = 0.20 if st.status == "INCUBATING" else 0.0
         fail_penalty = 0.35 * st.consecutive_failures
-        return win_rate + gain_bonus + explore + priority_bonus - fail_penalty
+        return win_rate + gain_bonus + explore + priority_bonus + incubation_bonus - fail_penalty
 
     def select_next_lineage(
         self,
@@ -499,7 +515,8 @@ class EvolutionaryArchive:
                 if st.cooldown_until_wave >= next_wave_idx:
                     st.status = "ERROR_COOLDOWN" if st.consecutive_failures > 0 else "COOLDOWN"
                     continue
-                st.status = "ACTIVE"
+                if st.status != "INCUBATING":
+                    st.status = "ACTIVE"
                 elig.append((self.ucb_score(st, sp.priority_bonus), sp))
             return elig, non_ret
 
@@ -558,15 +575,37 @@ class EvolutionaryArchive:
     ) -> Dict[str, Any]:
         self.total_waves += 1
         tk = "sota_fork" if track == "sota_fork" else "native"
-        st = self.lineages.setdefault(lineage_id, LineageState(lineage_id=lineage_id, family=family, track=tk))
+        st = self.lineages.setdefault(
+            lineage_id,
+            LineageState(
+                lineage_id=lineage_id,
+                family=family,
+                track=tk,
+                branch_kind=(
+                    proposal_spec.branch_kind
+                    if proposal_spec is not None and proposal_spec.branch_kind
+                    else ("sota_fork" if tk == "sota_fork" else "incumbent_refine")
+                ),
+                incubation_budget=(
+                    max(1, int(proposal_spec.incubation_budget))
+                    if proposal_spec is not None
+                    else 4
+                ),
+            ),
+        )
         st.track = tk
+        if proposal_spec is not None:
+            st.branch_kind = proposal_spec.branch_kind or st.branch_kind
+            st.incubation_budget = max(1, int(proposal_spec.incubation_budget))
         st.pulls += 1
         st.last_wave_id = wave_id
         st.last_seed = seed
 
         parent_at_start = launch_parent_score if launch_parent_score is not None else self.best_score
         global_before = self.best_score
+        lineage_best_before = st.best_score
         kept = False
+        incubating = False
         gain_vs_global = 0.0
         gain_vs_parent = 0.0
         promoted_lineage = False
@@ -626,15 +665,41 @@ class EvolutionaryArchive:
                 # Parent frontier improved -> un-retire all lineages for the new parent!
                 self._unretire_all_for_new_parent()
             else:
-                st.consecutive_zero_gain += 1
-                st.zero_streak_on_parent += 1
-                self.global_zero_gain_waves += 1
-                if self.max_zero_gain_per_parent > 0 and st.zero_streak_on_parent >= self.max_zero_gain_per_parent:
-                    st.status = "RETIRED_FOR_PARENT"
-                    st.retired_at_best_score = self.best_score
-                elif st.consecutive_zero_gain >= self.zero_gain_strike_limit:
-                    st.cooldown_until_wave = self.total_waves + self.cooldown_waves
-                    st.status = "COOLDOWN"
+                # v0.8.0 Stepping-Stone Incubation Protection for novel_paradigm & sota_fork lineages:
+                # If a nascent structural branch improves its OWN lineage_best within its incubation budget,
+                # preserve it as INCUBATING rather than cooling it down or retiring it against an older incumbent!
+                improved_own_branch = (
+                    lineage_best_before is None
+                    or _is_better(parsed_score, lineage_best_before, self.direction)
+                )
+                in_incubation_window = (
+                    st.branch_kind in ("novel_paradigm", "sota_fork")
+                    and st.pulls <= max(1, int(st.incubation_budget))
+                )
+                if in_incubation_window and improved_own_branch:
+                    incubating = True
+                    st.status = "INCUBATING"
+                    st.consecutive_zero_gain = 0
+                    st.cooldown_until_wave = 0
+                    # Promote incubating scientist proposal so subsequent waves can iterate on it
+                    if proposal_spec is not None and proposal_spec.stochastic:
+                        st.command = list(proposal_spec.command)
+                        st.timeout_seconds = proposal_spec.timeout_seconds
+                        st.env = dict(proposal_spec.env)
+                        st.stochastic = proposal_spec.stochastic
+                        st.description = proposal_spec.hypothesis[:200] or st.description
+                        st.promoted_from_proposal = proposal_spec.proposal_id
+                        promoted_lineage = True
+                else:
+                    st.consecutive_zero_gain += 1
+                    st.zero_streak_on_parent += 1
+                    self.global_zero_gain_waves += 1
+                    if self.max_zero_gain_per_parent > 0 and st.zero_streak_on_parent >= self.max_zero_gain_per_parent:
+                        st.status = "RETIRED_FOR_PARENT"
+                        st.retired_at_best_score = self.best_score
+                    elif st.consecutive_zero_gain >= self.zero_gain_strike_limit:
+                        st.cooldown_until_wave = self.total_waves + self.cooldown_waves
+                        st.status = "COOLDOWN"
 
         rec = {
             "schema": SCHEMA_CV_REC,
@@ -655,6 +720,8 @@ class EvolutionaryArchive:
             "is_full_cv": bool(is_full_cv),
             "verified": bool(verified),
             "kept": kept,
+            "incubating": incubating,
+            "branch_kind": st.branch_kind,
             "promoted_lineage": promoted_lineage,
             "improved_items": list(improved_items or []),
             "artifact_path": artifact_path,
@@ -758,6 +825,8 @@ class EventDrivenRSIDaemon:
                     track=str(item.get("track", "native")),
                     stochastic=bool(item.get("stochastic", True)),
                     depends_on=list(item.get("depends_on") or []),
+                    branch_kind=str(item.get("branch_kind") or ("sota_fork" if item.get("track") == "sota_fork" else "incumbent_refine")),
+                    incubation_budget=int(item.get("incubation_budget", 4)),
                 )
                 for item in (config.get("lineages") or [])
             ]
@@ -774,6 +843,8 @@ class EventDrivenRSIDaemon:
                         track="sota_fork",
                         stochastic=bool(item.get("stochastic", True)),
                         depends_on=list(item.get("depends_on") or []),
+                        branch_kind=str(item.get("branch_kind") or "sota_fork"),
+                        incubation_budget=int(item.get("incubation_budget", 4)),
                     )
                 )
             # Re-attach any dynamically promoted Scientist winning lineages from prior runs (P0-1)
@@ -881,6 +952,8 @@ class EventDrivenRSIDaemon:
                 track=str(first.get("track") or "native"),
                 stochastic=bool(first.get("stochastic", True)),
                 depends_on=list(first.get("depends_on") or []),
+                branch_kind=str(first.get("branch_kind") or ("sota_fork" if first.get("track") == "sota_fork" else "incumbent_refine")),
+                incubation_budget=int(first.get("incubation_budget", 4)),
             )
             inflight: Dict[str, Any] = {}
             if self.inflight_path.is_file():
@@ -973,6 +1046,39 @@ class EventDrivenRSIDaemon:
             _append_jsonl(ev_p, ev_row)
         except Exception:
             pass
+        # v0.8.0: Mirror proven wins and refuted scientist proposals into negative-knowledge base
+        if rec.get("verified") and rec.get("is_full_cv") and not rec.get("error"):
+            try:
+                from .knowledge import KnowledgeBase, KnowledgeEntry
+
+                kb = KnowledgeBase(self.root)
+                if rec.get("kept"):
+                    kb.record(
+                        KnowledgeEntry(
+                            entry_id=f"rsi-{rec['wave_id']}",
+                            exp_id=str(rec["wave_id"]),
+                            outcome="PROVEN_GAIN",
+                            component=str(rec.get("family") or rec.get("lineage_id") or "general"),
+                            what_changed=str(rec.get("notes") or rec.get("lineage_id"))[:160],
+                            evidence=f"score={rec.get('candidate_score')} gain={rec.get('gain')} ({rec.get('track')})",
+                            tags=[str(rec.get("lineage_id") or ""), str(rec.get("family") or "")],
+                        )
+                    )
+                elif str(rec.get("source") or "").startswith("scientist:") and not rec.get("incubating"):
+                    kb.record(
+                        KnowledgeEntry(
+                            entry_id=f"rsi-{rec['wave_id']}",
+                            exp_id=str(rec["wave_id"]),
+                            outcome="REFUTED",
+                            component=str(rec.get("family") or rec.get("lineage_id") or "general"),
+                            what_changed=str(rec.get("notes") or rec.get("lineage_id"))[:160],
+                            evidence=f"score={rec.get('candidate_score')} vs parent={rec.get('parent_score')} (no gain)",
+                            falsified_hypothesis=str(rec.get("notes") or rec.get("lineage_id"))[:160],
+                            tags=[str(rec.get("lineage_id") or ""), str(rec.get("family") or "")],
+                        )
+                    )
+            except Exception:
+                pass
 
     def _should_yield(self) -> Tuple[bool, str]:
         cmd = self.config.get("yield_check_command")
@@ -1303,6 +1409,8 @@ class EventDrivenRSIDaemon:
                                     env=dict(prop.env),
                                     track=prop.track,
                                     stochastic=prop.stochastic,
+                                    branch_kind=prop.branch_kind,
+                                    incubation_budget=prop.incubation_budget,
                                 )
                             )
                 self._sync_wave_to_research_ledger(rec)

@@ -427,3 +427,176 @@ def select_audit_champion(
         return None
     eligible.sort(key=lambda item: item[0], reverse=True)
     return eligible[0][1]
+
+
+def double_checked_acceptance(
+    candidates: Dict[str, Dict[str, Dict[str, Any]]],
+    parent_per_task: Dict[str, Dict[str, Any]],
+    *,
+    direction: str = "max",
+    mode: str = "consensus",
+    min_gain: float = 1e-6,
+    seed: int = 42,
+    domain_weights: Optional[Dict[str, float]] = None,
+) -> Dict[str, Any]:
+    """Double-Checked Acceptance gate countering the Winner's Curse (arXiv:2612.35155).
+
+    Deterministically splits common tasks into two domain-stratified disjoint halves
+    (half_a, half_b), selects the top candidate independently on each half, and
+    cross-evaluates each winner on the opposite half to obtain an unbiased out-of-sample
+    gain estimate and detect selection confirmation bias.
+    """
+    if direction not in ("max", "min"):
+        raise ValueError(f"Unsupported direction: {direction}")
+    if mode not in ("consensus", "argmax"):
+        raise ValueError(f"Unsupported mode: {mode}")
+
+    if not candidates:
+        return {
+            "accepted": False,
+            "winner_id": None,
+            "mode": mode,
+            "winner_a": None,
+            "winner_b": None,
+            "cross_gain_a": 0.0,
+            "cross_gain_b": 0.0,
+            "unbiased_cross_gain": 0.0,
+            "pooled_best_id": None,
+            "pooled_best_gain": 0.0,
+            "confirmation_bias_estimate": 0.0,
+            "winner_curse_detected": False,
+            "n_common_tasks": 0,
+            "reason": "no_candidates",
+        }
+
+    cand_ids = sorted(candidates.keys())
+    common_set = set(parent_per_task.keys())
+    for cid in cand_ids:
+        common_set &= set(candidates[cid].keys())
+    common = sorted(common_set)
+
+    if len(common) < 2:
+        return {
+            "accepted": False,
+            "winner_id": None,
+            "mode": mode,
+            "winner_a": None,
+            "winner_b": None,
+            "cross_gain_a": 0.0,
+            "cross_gain_b": 0.0,
+            "unbiased_cross_gain": 0.0,
+            "pooled_best_id": None,
+            "pooled_best_gain": 0.0,
+            "confirmation_bias_estimate": 0.0,
+            "winner_curse_detected": False,
+            "n_common_tasks": len(common),
+            "reason": "insufficient_common_tasks",
+        }
+
+    task_domain: Dict[str, str] = {}
+    by_domain: Dict[str, List[str]] = defaultdict(list)
+    for tid in common:
+        p_dom = parent_per_task[tid].get("domain")
+        if p_dom:
+            dom = str(p_dom)
+        else:
+            dom = "default"
+            for cid in cand_ids:
+                c_dom = candidates[cid][tid].get("domain")
+                if c_dom:
+                    dom = str(c_dom)
+                    break
+        task_domain[tid] = dom
+        by_domain[dom].append(tid)
+
+    rng = random.Random(seed)
+    half_a: List[str] = []
+    half_b: List[str] = []
+    for dom in sorted(by_domain.keys()):
+        tasks_d = list(by_domain[dom])
+        rng.shuffle(tasks_d)
+        mid = len(tasks_d) // 2
+        half_a.extend(tasks_d[:mid])
+        half_b.extend(tasks_d[mid : 2 * mid])
+        if len(tasks_d) % 2 == 1:
+            if len(half_a) <= len(half_b):
+                half_a.append(tasks_d[-1])
+            else:
+                half_b.append(tasks_d[-1])
+
+    def _subset_delta(cid: str, task_ids: Sequence[str]) -> float:
+        cand_tasks = candidates[cid]
+        dom_diffs: Dict[str, List[float]] = defaultdict(list)
+        for tid in task_ids:
+            raw_diff = float(cand_tasks[tid]["score"]) - float(parent_per_task[tid]["score"])
+            diff = (-raw_diff) if direction == "min" else raw_diff
+            dom_diffs[task_domain[tid]].append(diff)
+        doms = sorted(dom_diffs.keys())
+        if not doms:
+            return 0.0
+        if domain_weights:
+            w_raw = {d: float(domain_weights.get(d, 0.0)) for d in doms}
+            w_sum = sum(w_raw.values()) or 1.0
+            weights = {d: w_raw[d] / w_sum for d in doms}
+        else:
+            weights = {d: 1.0 / len(doms) for d in doms}
+        return sum(weights[d] * (sum(dom_diffs[d]) / len(dom_diffs[d])) for d in doms)
+
+    deltas_a = {cid: _subset_delta(cid, half_a) for cid in cand_ids}
+    deltas_b = {cid: _subset_delta(cid, half_b) for cid in cand_ids}
+    deltas_pooled = {cid: _subset_delta(cid, common) for cid in cand_ids}
+
+    winner_a = max(cand_ids, key=lambda cid: deltas_a[cid])
+    cross_gain_a = deltas_b[winner_a]
+    winner_b = max(cand_ids, key=lambda cid: deltas_b[cid])
+    cross_gain_b = deltas_a[winner_b]
+
+    unbiased_cross_gain = round(0.5 * (cross_gain_a + cross_gain_b), 6)
+    pooled_best_id = max(cand_ids, key=lambda cid: deltas_pooled[cid])
+    pooled_best_gain = round(deltas_pooled[pooled_best_id], 6)
+    confirmation_bias_estimate = round(pooled_best_gain - unbiased_cross_gain, 6)
+    winner_curse_detected = bool(pooled_best_gain > min_gain and unbiased_cross_gain <= min_gain)
+
+    if mode == "consensus":
+        accepted = bool(
+            winner_a == winner_b
+            and cross_gain_a > min_gain
+            and cross_gain_b > min_gain
+        )
+        winner_id = winner_a if accepted else None
+        if accepted:
+            reason = "consensus_cross_validated"
+        elif winner_a != winner_b:
+            reason = "split_disagreement_winners_curse" if winner_curse_detected else "split_disagreement"
+        else:
+            reason = "insufficient_cross_gain"
+    else:
+        if cross_gain_a >= cross_gain_b:
+            best_cross_id, best_cross_gain = winner_a, cross_gain_a
+        else:
+            best_cross_id, best_cross_gain = winner_b, cross_gain_b
+        accepted = bool(best_cross_gain > min_gain and unbiased_cross_gain > 0.0)
+        winner_id = best_cross_id if accepted else None
+        if accepted:
+            reason = "argmax_cross_validated"
+        elif winner_curse_detected:
+            reason = "winners_curse_rejected"
+        else:
+            reason = "insufficient_cross_gain"
+
+    return {
+        "accepted": accepted,
+        "winner_id": winner_id,
+        "mode": mode,
+        "winner_a": winner_a,
+        "winner_b": winner_b,
+        "cross_gain_a": round(cross_gain_a, 6),
+        "cross_gain_b": round(cross_gain_b, 6),
+        "unbiased_cross_gain": unbiased_cross_gain,
+        "pooled_best_id": pooled_best_id,
+        "pooled_best_gain": pooled_best_gain,
+        "confirmation_bias_estimate": confirmation_bias_estimate,
+        "winner_curse_detected": winner_curse_detected,
+        "n_common_tasks": len(common),
+        "reason": reason,
+    }

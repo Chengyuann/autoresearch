@@ -35,3 +35,10 @@
   3. **当前在跑什么与下一步**：当前机器正在执行哪项任务、预计何时出结果、下一步准备验证什么方向。
   4. **是否需要人工介入**：无卡点直接写「目前无需处理」；有故障或需要拍板时放到首句并给出具体选项。
 - **表达底线**：正文不塞长文件路径、代码名和加号拼词（如需留痕，统一放到末尾括号中备查）；禁用压缩黑话与比喻词；无新增涨分且无异常时保持静默。
+
+## 6. v0.8.0 自主发现与防跑偏操作规则
+- **多分支探索与培育期保护（`autoresearch tree`）**：同时维护开源最高分改版（`sota_fork`）、新范式探索（`novel_paradigm`）与现有冠军微调（`incumbent_refine`）等多条分支；新范式与开源改版在培育期内（默认前 `4` 轮）只要刷新本分支最好成绩就保留为 `INCUBATING` 踏脚石，不因暂低于旧冠军被提前放弃；分支连续无本分支进步后自动退役。
+- **落后先消融再定向推进（`autoresearch ablate`）**：当成绩落后外部开源最高分超过 `3%` 且当前基线无消融记录时，先对 `data_and_split`、`features_and_representation`、`backbone_architecture`、`loss_and_training`、`postproc_and_ensemble` 做组件消融并锁定正向收益最大的瓶颈模块；新提案先经过假设锦标赛打分与负向知识冲突过滤再分配算力。
+- **双重交叉核验与背离中断（`autoresearch guard`）**：多候选晋升须经按域分层 50/50 交叉核验过滤赢家诅咒；一旦本地 CV 与线上公榜出现大幅差距、秩相关性低于 `0.2` 或连续多次本地涨分而公榜停滞（触发 `BLOCKED_CV_LB_DIVERGENCE`），立刻停止继续调参，先重新校准验证集划分。
+- **记录负向知识并定时换新会话（`autoresearch kb` / `autoresearch handoff`）**：每次实验结束后向 `.autoresearch/knowledge.jsonl` 写入 `PROVEN_GAIN`、`REFUTED`、`INCONCLUSIVE` 或 `INFRA_LESSON` 结论与可复用行为准则，自动刷新 `<80` 行的 `KNOWLEDGE_BASE.md`；新立项前必须先查冲突，禁止重复尝试已证伪方案。单个会话达到 `12` 轮或运行满 `6` 小时时，编译 `<120` 行的 `.autoresearch/FRESH_SESSION_BRIEF.md` 并作为唯一初始上下文切入全新短会话。
+- **30 分钟首分时限与零验证改代码上限（`autoresearch guard`）**：新项目启动 `30` 分钟内必须跑出首个经过核验的完整本地 CV 基线分；上次有效完整 CV 后若累计 `≥ 5` 次 Git 提交或新增 `≥ 3000` 行代码仍无新分数（触发 `BLOCKED_UNSCORED_CODE_CHURN`），立刻停止重构辅助代码，只允许执行基线跑分、盲测认证或验证集重校准。

@@ -21,6 +21,11 @@ from .evaluator import (
     evaluate_promotion_gate,
     select_audit_champion,
 )
+from .guardrails import (
+    ALLOWED_CHURN_RECOVERY_CLASSES,
+    run_all_discovery_guardrails,
+)
+from .knowledge import KnowledgeBase
 from .models import (
     BranchConfig,
     ExperimentRecord,
@@ -335,6 +340,47 @@ class ExperimentLedger:
                 "suggested_branch": suggested_branch,
             }
 
+        dg = snap.get("discovery_guardrails") or {}
+        churn = dg.get("code_churn") or {}
+        if churn.get("blocked") and proposal.change_class not in (
+            *ALLOWED_CHURN_RECOVERY_CLASSES,
+            "frontier_rebase",
+            "structural_pivot",
+        ):
+            return {
+                "admitted": False,
+                "admission_status": "BLOCKED_UNSCORED_CODE_CHURN",
+                "reason": str(churn.get("reason") or "Unscored code churn exceeded threshold."),
+                "pending_same_split_audits": pending_audits,
+                "max_pending_audits": max_pending,
+                "branch_budget_locked": budget_locked,
+                "discovery_guardrails": dg,
+                "suggested_branch": suggested_branch,
+            }
+
+        cv_lb = dg.get("cv_lb_divergence") or {}
+        if cv_lb.get("diverged") and proposal.change_class not in (
+            "validation_recalibration",
+            "audit_certification",
+            "structural_pivot",
+            "frontier_rebase",
+        ):
+            return {
+                "admitted": False,
+                "admission_status": "BLOCKED_CV_LB_DIVERGENCE",
+                "reason": (
+                    f"Local CV ({cv_lb.get('latest_local_cv')}) diverged from Online LB "
+                    f"({cv_lb.get('latest_online_lb')}) by abs_gap={cv_lb.get('abs_gap')} / "
+                    f"rel_gap={cv_lb.get('rel_gap')}. Submit `change_class='validation_recalibration'` "
+                    "to realign the validation split before routine tuning."
+                ),
+                "pending_same_split_audits": pending_audits,
+                "max_pending_audits": max_pending,
+                "branch_budget_locked": budget_locked,
+                "discovery_guardrails": dg,
+                "suggested_branch": suggested_branch,
+            }
+
         if backpressure and proposal.change_class != "audit_certification":
             return {
                 "admitted": False,
@@ -366,13 +412,15 @@ class ExperimentLedger:
                 "suggested_branch": suggested_branch,
             }
 
+        kb_conflict = KnowledgeBase(self.project_root).check_proposal_conflict(proposal.title)
         return {
             "admitted": True,
             "admission_status": "ADMITTED",
-            "reason": "Passed audit backpressure and hard stagnation budget checks.",
+            "reason": "Passed audit backpressure, discovery guardrails, and hard stagnation budget checks.",
             "pending_same_split_audits": pending_audits,
             "max_pending_audits": max_pending,
             "branch_budget_locked": budget_locked,
+            "kb_conflict_warning": kb_conflict["warning"] if kb_conflict.get("has_conflict") else "",
             "suggested_branch": suggested_branch,
         }
 
@@ -525,6 +573,15 @@ class ExperimentLedger:
         frontier_status = evaluate_frontier_status(records, spec)
         frontier_lag_locked = bool(frontier_status and frontier_status.get("frontier_lag_locked"))
 
+        # v0.8.0 Discovery-First guardrails (CV-LB divergence, unscored code churn, time-to-first-score)
+        discovery_guardrails = run_all_discovery_guardrails(
+            self.project_root,
+            direction=metric_direction,
+            max_commits_without_cv=int(spec.get("max_commits_without_cv", 5)),
+            max_lines_without_cv=int(spec.get("max_lines_without_cv", 3000)),
+            deadline_minutes=float(spec.get("first_score_deadline_minutes", 30.0)),
+        )
+
         # Active proposals filtered strictly by unified `proposal_id` (fixes exp_id mismatch bug)
         completed_proposal_ids = {
             r.proposal_id for r in records if r.proposal_id and r.status == "COMPLETED"
@@ -607,6 +664,7 @@ class ExperimentLedger:
             "formal_submission_budget_total": formal_budget,
             "milestone_warning": milestone_warn,
             "frontier_status": frontier_status,
+            "discovery_guardrails": discovery_guardrails,
             "pending_same_split_audits": pending_same_split_audits,
             "max_pending_audits": max_pending_audits,
             "audit_backpressure": audit_backpressure,
@@ -667,6 +725,13 @@ class ExperimentLedger:
                 "pending same-split audits — certify Tier-2 Audit before new exploration!)"
                 if snap.get("audit_backpressure")
                 else f"- **Pending Audits**: `{snap.get('pending_same_split_audits', 0)}/{snap.get('max_pending_audits', 3)}`"
+            ),
+            *(
+                [
+                    f"- **Discovery Guardrails**: `BLOCKED` ({', '.join(snap['discovery_guardrails'].get('blocking_reasons') or [])})"
+                ]
+                if snap.get("discovery_guardrails") and not snap["discovery_guardrails"].get("ok", True)
+                else []
             ),
             f"- **Domain EVI**: `{snap['domain_evi']}` | **Explore Oracle Union**: `{snap['oracle_union_explore']}` (Unsolved: `{snap['hard_unsolved_count']}`)",
             "",
