@@ -419,6 +419,18 @@ def run_field_benchmark(
         })
         final_score = round(capped_c, 1)
 
+    # Trap D: Zero-activity idle window must never score 100/100 (P1-8)
+    if n_win_exp == 0 and tot_job_s <= 0.0 and tot_added == 0:
+        traps_triggered.append({
+            "trap": "TRAP_D_IDLE_NO_ACTIVITY",
+            "cap": 0.0,
+            "detail": (
+                f"Zero completed experiments, zero tracked compute seconds, and zero code changes "
+                f"in the last {window_hours:g}h window (idle project)."
+            ),
+        })
+        final_score = 0.0
+
     return {
         "schema": "autoresearch-field-benchmark-v1",
         "project": snap.get("project", root.name),

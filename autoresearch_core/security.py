@@ -129,7 +129,10 @@ def inspect_git_snapshot(project_root: Path) -> GitSnapshot:
     rc_sha, sha = _git("rev-parse", "HEAD")
     rc_br, branch = _git("rev-parse", "--abbrev-ref", "HEAD")
     rc_st, status_out = _git("status", "--porcelain")
-    dirty = [ln.strip() for ln in status_out.splitlines() if ln.strip()] if rc_st == 0 else []
+    if rc_st != 0:
+        dirty = ["<git-status-failed>"]
+    else:
+        dirty = [ln.strip() for ln in status_out.splitlines() if ln.strip()]
     return GitSnapshot(
         is_git_repo=True,
         commit_sha=sha if rc_sha == 0 else None,

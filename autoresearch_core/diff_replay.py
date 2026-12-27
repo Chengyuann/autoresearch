@@ -155,6 +155,18 @@ def verify_canaries_and_merge(
             "scores": {},
         }
 
+    required_live = set(plan.diverged) | set(plan.unverified) | set(plan.canary_tasks)
+    missing_live = sorted(tid for tid in required_live if tid not in live_outcomes)
+    if missing_live:
+        return {
+            "eval_mode": "incomplete_missing_live_tasks",
+            "inheritance_valid": False,
+            "canary_mismatches": [{"task_id": tid, "reason": "missing_required_live_outcome"} for tid in missing_live],
+            "missing_tasks": missing_live,
+            "inherited_count": 0,
+            "scores": {},
+        }
+
     final_scores: Dict[str, float] = {}
     inherited_count = 0
     for tid, p_ep in parent_episodes.items():

@@ -300,6 +300,15 @@ def evaluate_promotion_gate(
 
     paired = None
     if c_sp.per_task and p_sp.per_task:
+        overlap = set(c_sp.per_task.keys()) & set(p_sp.per_task.keys())
+        if not overlap:
+            return {
+                "gate": "BLOCKED_DISJOINT_TASKS",
+                "compared_tier": common_tier.value,
+                "paired": None,
+                "delta_ast_branches": delta_ast,
+                "reason": f"Candidate and parent have 0 overlapping tasks on {common_tier.value}; cannot compare",
+            }
         paired = stratified_paired_bootstrap(
             c_sp.per_task,
             p_sp.per_task,
@@ -319,6 +328,16 @@ def evaluate_promotion_gate(
                 f"Same-tier ({common_tier.value}) delta {score_delta:+.4f} <= 0 "
                 f"while AST branches increased by {delta_ast:+d}"
             ),
+        }
+
+    # Hard rule 1b: strict regression blocks promotion even when AST complexity did not grow (P1-6)
+    if score_delta < -1e-6:
+        return {
+            "gate": "BLOCKED_REGRESSION",
+            "compared_tier": common_tier.value,
+            "paired": paired,
+            "delta_ast_branches": delta_ast,
+            "reason": f"Same-tier ({common_tier.value}) mean score regressed by {score_delta:+.4f}",
         }
 
     # Hard rule 2: if paired bootstrap shows significant regression -> BLOCK

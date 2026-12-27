@@ -104,7 +104,7 @@ python3 -m autoresearch_core.cli verify-submit --root /path/to/your_project --da
 # 8. 运行事件驱动 RSI 守护引擎（单步试跑 / 常驻循环 / Scientist 热注入提案 / 查看档案库状态）
 python3 -m autoresearch_core.cli rsi step --root /path/to/your_project --config .rsi_daemon/config.json
 python3 -m autoresearch_core.cli rsi run  --root /path/to/your_project --config .rsi_daemon/config.json
-python3 -m autoresearch_core.cli rsi enqueue --root /path/to/your_project --id prop01 --lineage new_op --family structural --hypothesis "New structural operator" -- python3 run_wave.py
+python3 -m autoresearch_core.cli rsi enqueue --root /path/to/your_project --proposal-id prop01 --lineage new_op --family structural --hypothesis "New structural operator" -- python3 run_wave.py
 python3 -m autoresearch_core.cli rsi status --root /path/to/your_project
 
 # 9. 运行全套单元测试与回归测试

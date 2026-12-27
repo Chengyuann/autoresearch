@@ -240,7 +240,8 @@ class ExperimentLedger:
             best_audit = None
             best_explore = None
             stagnation = 0
-            running_best = -1e9
+            running_best_audit = -1e9
+            running_best_explore = -1e9
             avg_hours = sum(r.compute_hours for r in b_recs) / n_runs if n_runs else 0.5
 
             for r in b_recs:
@@ -250,11 +251,16 @@ class ExperimentLedger:
                     best_audit = s_aud
                 if s_exp is not None and (best_explore is None or s_exp > best_explore):
                     best_explore = s_exp
-                # Track stagnation strictly on comparable primary metric
-                metric = s_aud if s_aud is not None else s_exp
-                if metric is not None:
-                    if metric > running_best + 1e-6:
-                        running_best = metric
+                # Track stagnation strictly within comparable split tier (never compare Audit vs Explore!)
+                if s_aud is not None:
+                    if s_aud > running_best_audit + 1e-6:
+                        running_best_audit = s_aud
+                        stagnation = 0
+                    else:
+                        stagnation += 1
+                elif s_exp is not None:
+                    if s_exp > running_best_explore + 1e-6:
+                        running_best_explore = s_exp
                         stagnation = 0
                     else:
                         stagnation += 1

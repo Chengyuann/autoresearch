@@ -168,22 +168,18 @@ def _cmd_rsi(args: argparse.Namespace, trailing_cmd: List[str]) -> int:
             return 0
         print(json.dumps({"ok": False, "error": "rsi_daemon_status.json not found"}, indent=2))
         return 1
-    if not cfg_path.is_file():
-        print(json.dumps({"ok": False, "error": f"config not found: {cfg_path}"}, indent=2))
-        return 2
-    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-    daemon = EventDrivenRSIDaemon(root, cfg)
     if act == "set-sota":
         if args.score is None:
             print(json.dumps({"ok": False, "error": "missing --score"}, indent=2))
             return 2
-        st = daemon.archive.set_open_source_sota(
-            float(args.score),
+        ov = EventDrivenRSIDaemon.write_sota_override(
+            root,
+            score=float(args.score),
             label=args.label or "open_source_sota",
             source_url=args.source_url or "",
             mutation_variants=args.mutation_variants,
         )
-        print(json.dumps({"ok": True, "sota_dual_track": st}, ensure_ascii=False, indent=2))
+        print(json.dumps({"ok": True, "sota_override": ov}, ensure_ascii=False, indent=2))
         return 0
     if act == "enqueue":
         if not trailing_cmd:
@@ -198,9 +194,14 @@ def _cmd_rsi(args: argparse.Namespace, trailing_cmd: List[str]) -> int:
             timeout_seconds=args.timeout,
             track=args.track,
         )
-        qlen = daemon.enqueue_proposal(prop)
+        qlen = EventDrivenRSIDaemon.enqueue_proposal_file(root, prop)
         print(json.dumps({"ok": True, "queued": qlen, "proposal_id": prop.proposal_id, "track": prop.track}, ensure_ascii=False, indent=2))
         return 0
+    if not cfg_path.is_file():
+        print(json.dumps({"ok": False, "error": f"config not found: {cfg_path}"}, indent=2))
+        return 2
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    daemon = EventDrivenRSIDaemon(root, cfg)
     if act == "step":
         res = daemon.run_one_wave()
         print(json.dumps(res, ensure_ascii=False, indent=2))
