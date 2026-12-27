@@ -26,6 +26,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import subprocess
 import threading
 import time
@@ -1419,10 +1420,18 @@ def compute_rsi_velocity(
         and r.get("candidate_score") is not None
     ]
     verified_waves = len(verified_rows)
-    hyp_keys = {
-        (str(r.get("lineage_id") or ""), str(r.get("notes") or "")[:80].strip())
-        for _, r in verified_rows
-    }
+    _TELEM_RE = re.compile(r"\b(?:forge_s|wall_s|elapsed_s|elapsed|time_s|seed|probed|errors|saved|ms|pid|ts)=[^\s,;]+")
+
+    def _hyp_sig(rec: Dict[str, Any]) -> Tuple[str, str]:
+        lid = str(rec.get("lineage_id") or "")
+        src = str(rec.get("source") or "")
+        if src.startswith("scientist:"):
+            return (lid, src)
+        clean_note = _TELEM_RE.sub("", str(rec.get("notes") or "")).strip()
+        clean_note = " ".join(clean_note.split())[:80]
+        return (lid, clean_note)
+
+    hyp_keys = {_hyp_sig(r) for _, r in verified_rows}
     distinct_hypotheses = len(hyp_keys)
     kept_rows = [(ts, r) for ts, r in verified_rows if r.get("kept") is True]
     kept_wins = len(kept_rows)

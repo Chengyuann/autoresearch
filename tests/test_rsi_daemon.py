@@ -300,24 +300,26 @@ def test_compute_rsi_velocity_metrics_and_winner_inheritance_lag(tmp_path: Path)
     t0 = datetime(2026, 12, 27, 10, 0, 0, tzinfo=timezone.utc)
     cv_path = tmp_path / "cv_ledger.jsonl"
     rows = []
-    # 5 identical zero-gain waves of same hypothesis -> counts as 1 distinct hypothesis, NOT 5
+    # 5 waves of same operator with varying runtime telemetry -> still counts as 1 distinct hypothesis, NOT 5!
     for i in range(5):
         rows.append({
-            "wave_id": f"w{i+1}", "lineage_id": "op_a", "notes": "same_fixed_op",
+            "wave_id": f"w{i+1}", "lineage_id": "op_a", "source": "ucb_lineage",
+            "notes": f"op=op_a probed=48 errors=0 saved=0 forge_s={100 + i}.5 wall_s={101 + i}.2",
             "at_utc": (t0 + timedelta(minutes=i)).isoformat(), "elapsed_s": 10.0,
             "parent_score": 123672.0, "candidate_score": 123672.0, "gain": 0.0,
             "is_full_cv": True, "verified": True, "kept": False, "error": None,
         })
     # 1 winning wave at t0 + 10m improving 123672 -> 123670 (gain=2.0)
     rows.append({
-        "wave_id": "w6", "lineage_id": "op_b", "notes": "subdag_exact_k12",
+        "wave_id": "w6", "lineage_id": "op_b", "source": "scientist:prop-1", "notes": "subdag_exact_k12",
         "at_utc": (t0 + timedelta(minutes=10)).isoformat(), "elapsed_s": 30.0,
         "parent_score": 123672.0, "candidate_score": 123670.0, "gain": 2.0,
         "is_full_cv": True, "verified": True, "kept": True, "error": None,
     })
     # Next wave finishes 35s after w6 with elapsed_s=20s -> launched 15s after w6 on parent_score=123670!
     rows.append({
-        "wave_id": "w7", "lineage_id": "op_a", "notes": "same_fixed_op",
+        "wave_id": "w7", "lineage_id": "op_a", "source": "ucb_lineage",
+        "notes": "op=op_a probed=48 errors=0 saved=0 forge_s=18.9 wall_s=20.0",
         "at_utc": (t0 + timedelta(minutes=10, seconds=35)).isoformat(), "elapsed_s": 20.0,
         "parent_score": 123670.0, "candidate_score": 123670.0, "gain": 0.0,
         "is_full_cv": True, "verified": True, "kept": False, "error": None,
